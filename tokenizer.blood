@@ -1,0 +1,868 @@
+/// The tokenization stage: https://html.spec.whatwg.org/multipage/parsing.html#tokenization
+///
+/// The standard describes it as 84 states that each read a character. Here the whole source is at hand, so
+/// most of those states are places in the functions below. The states that are left are the ones that last
+/// from one token to the next.
+namespace html5
+
+/// How text is read.
+@derive(Copy, Eq, Show)
+pub enum State {
+    /// Text, tags and character references.
+    Data
+    /// Text and character references, up to the end tag of the element (`<title>`).
+    Rcdata
+    /// Text up to the end tag of the element (`<style>`).
+    Rawtext
+    /// As `Rawtext`, but `<!-- <script> </script> -->` doesn't end the element.
+    ScriptData
+    /// Text up to the end of the source.
+    Plaintext
+    /// Text up to `]]>`, in SVG and MathML.
+    Cdata
+}
+
+pub struct Tokenizer {
+    pub state: State
+    /// Whether the current element is in SVG or MathML, where `<![CDATA[` starts text.
+    pub in_foreign: bool
+    /// The errors so far, if the options ask for them.
+    pub errors: Vec<Error>
+    /// The name of the last start tag. Its end tag is the only one that ends raw text.
+    pub last_start_tag: str
+    priv text: view str
+    priv src: [u8]
+    priv at: u64
+    priv report: bool
+    priv processing_instructions: bool
+}
+
+pub fn Tokenizer.new(source: str, options: Options) -> Tokenizer from source {
+    let z = Tokenizer {
+        state: .Data
+        in_foreign: false
+        errors: []
+        last_start_tag: ""
+        text: source
+        src: source
+        at: 0
+        report: options.errors
+        processing_instructions: options.processing_instructions
+    }
+    if options.errors { check_input(source, mut z.errors) }
+    z
+}
+
+/// Reads the next token into `t`. After the last one its kind is `.Eof`.
+pub fn Tokenizer.next(mut z: Tokenizer, mut t: Token) {
+    loop {
+        reset(mut t, z.at)
+        if at_end(z) && z.state != .Cdata { return }
+        match z.state {
+            .Data => read_data(mut z, mut t)
+            .Rcdata | .Rawtext => read_raw_text(mut z, mut t)
+            .ScriptData => read_script(mut z, mut t)
+            .Plaintext => read_plaintext(mut z, mut t)
+            .Cdata => read_cdata(mut z, mut t)
+        }
+        if t.kind != .Eof { break }
+    }
+    if t.kind is .StartTag { z.last_start_tag = t.name.clone() }
+}
+
+// The functions below leave the token's kind at `.Eof` if they get past something that isn't a token, such as
+// `</>` or a tag that the source ends in.
+
+// Reading characters
+
+/// The byte `ahead` of the current one, or 0 past the end. A 0 may also be in the source.
+@inline
+priv fn peek(z: Tokenizer, ahead: u64) -> u8 {
+    let i = z.at + ahead
+    if i < z.src.len() { z.src[i] } else { 0 }
+}
+
+@inline
+priv fn at_end(z: Tokenizer) -> bool { z.at >= z.src.len() }
+
+@inline
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 0x0C }
+
+/// Whether a tag name ends at `at`.
+priv fn ends_name(src: [u8], at: u64) -> bool {
+    at < src.len() && (is_space(src[at]) || src[at] == '/' || src[at] == '>')
+}
+
+priv fn skip_space(mut z: Tokenizer) {
+    let i = z.at
+    while i < z.src.len() && is_space(z.src[i]) { i += 1 }
+    z.at = i
+}
+
+@inline
+priv fn error(mut z: Tokenizer, code: Code, at: u64) {
+    if z.report { z.errors.push(Error { code, at }) }
+}
+
+/// Copies the source from the current byte up to `end`.
+@inline
+priv fn copy_to(mut z: Tokenizer, mut out: str, end: u64) {
+    if end > z.at {
+        out.push(z.text[z.at..end])
+        z.at = end
+    }
+}
+
+/// Reads a carriage return, or one and a line feed, as a line feed.
+priv fn read_return(mut z: Tokenizer, mut out: str) {
+    out.push("\n")
+    z.at += if peek(z, 1) == '\n' { 2 } else { 1 }
+}
+
+/// Reads a U+0000 as U+FFFD.
+priv fn read_null(mut z: Tokenizer, mut out: str) {
+    error(mut z, .UnexpectedNullCharacter, z.at)
+    out.push("\u{fffd}")
+    z.at += 1
+}
+
+/// Copies the source up to a byte `a` or `b`, or to the end.
+priv fn read_until(mut z: Tokenizer, mut out: str, a: u8, b: u8) {
+    loop {
+        let i = z.at
+        while i < z.src.len() {
+            let c = z.src[i]
+            if c == a || c == b || c == 0 || c == '\r' { break }
+            i += 1
+        }
+        copy_to(mut z, mut out, i)
+        if at_end(z) { return }
+        let c = z.src[z.at]
+        if c == a || c == b { return }
+        if c == 0 { read_null(mut z, mut out) } else { read_return(mut z, mut out) }
+    }
+}
+
+/// Reads a name in lowercase, up to where `ends` says so.
+priv fn read_name(mut z: Tokenizer, ends: u8 -> bool) -> str {
+    let start = z.at
+    let i = start
+    let plain = true
+    while i < z.src.len() && !ends(z.src[i]) {
+        let c = z.src[i]
+        if c == 0 || (c >= 'A' && c <= 'Z') { plain = false }
+        i += 1
+    }
+    z.at = i
+    if plain { return z.text[start..i].clone() }
+    let out = ""
+    let from = start
+    for k in start..i {
+        if z.src[k] == 0 {
+            error(mut z, .UnexpectedNullCharacter, k)
+            out.push(z.text[from..k])
+            out.push("\u{fffd}")
+            from = k + 1
+        }
+    }
+    out.push(z.text[from..i])
+    std.text.ascii_lower_str(out)
+}
+
+/// Whether the source continues with `word`, which is in lowercase, in any case.
+priv fn follows(z: Tokenizer, ahead: u64, word: str) -> bool {
+    let from = z.at + ahead
+    if z.src.len() < from + word.len() { return false }
+    for i in 0..word.len() {
+        if std.text.ascii_lower(z.src[from + i]) != word.byte(i) { return false }
+    }
+    true
+}
+
+// Text
+
+priv fn read_data(mut z: Tokenizer, mut t: Token) {
+    loop {
+        let i = z.at
+        while i < z.src.len() {
+            let c = z.src[i]
+            if c == '<' || c == '&' || c == 0 || c == '\r' { break }
+            i += 1
+        }
+        copy_to(mut z, mut t.text, i)
+        if at_end(z) { break }
+        match z.src[z.at] {
+            '&' => read_reference(mut z, mut t.text, false)
+            '\r' => read_return(mut z, mut t.text)
+            0 => {
+                if !t.text.is_empty() { break }
+                error(mut z, .UnexpectedNullCharacter, z.at)
+                z.at += 1
+                t.kind = .Null
+                return
+            }
+            _ => {
+                if !starts_markup(mut z) {
+                    t.text.push("<")
+                    z.at += 1
+                    continue
+                }
+                if !t.text.is_empty() { break }
+                return read_markup(mut z, mut t)
+            }
+        }
+    }
+    if !t.text.is_empty() { t.kind = .Text }
+}
+
+/// Whether the `<` that the tokenizer is at starts a tag or the like, and isn't just text.
+priv fn starts_markup(mut z: Tokenizer) -> bool {
+    let c = peek(z, 1)
+    if std.text.is_ascii_alpha(c) || c == '!' || c == '?' { return true }
+    if c == '/' && z.at + 2 < z.src.len() { return true }
+    if z.at + 1 == z.src.len() || c == '/' {
+        error(mut z, .EofBeforeTagName, z.src.len())
+    } else {
+        error(mut z, .InvalidFirstCharacterOfTagName, z.at + 1)
+    }
+    false
+}
+
+/// Reads what the `<` starts.
+priv fn read_markup(mut z: Tokenizer, mut t: Token) {
+    t.at = z.at
+    match peek(z, 1) {
+        '!' => read_declaration(mut z, mut t)
+        '?' => read_processing_instruction(mut z, mut t)
+        '/' => {
+            let c = peek(z, 2)
+            if std.text.is_ascii_alpha(c) {
+                z.at += 2
+                return read_tag(mut z, mut t, .EndTag)
+            }
+            if c == '>' {
+                error(mut z, .MissingEndTagName, z.at + 2)
+                z.at += 3
+                return
+            }
+            error(mut z, .InvalidFirstCharacterOfTagName, z.at + 2)
+            z.at += 2
+            read_bogus_comment(mut z, mut t)
+        }
+        _ => {
+            z.at += 1
+            read_tag(mut z, mut t, .StartTag)
+        }
+    }
+}
+
+/// Whether the source continues with the end tag of the element that the text is in.
+priv fn at_own_end_tag(z: Tokenizer) -> bool {
+    let name = z.last_start_tag
+    !name.is_empty() && peek(z, 1) == '/' && follows(z, 2, name) && ends_name(z.src, z.at + 2 + name.len())
+}
+
+/// Reads the element's end tag, or the text before it if there is any.
+priv fn read_own_end_tag(mut z: Tokenizer, mut t: Token) {
+    if !t.text.is_empty() {
+        t.kind = .Text
+        return
+    }
+    t.at = z.at
+    z.at += 2
+    z.state = .Data
+    read_tag(mut z, mut t, .EndTag)
+}
+
+priv fn read_raw_text(mut z: Tokenizer, mut t: Token) {
+    let references: u8 = if z.state is .Rcdata { '&' } else { '<' }
+    loop {
+        read_until(mut z, mut t.text, '<', references)
+        if at_end(z) { break }
+        if z.src[z.at] == '&' {
+            read_reference(mut z, mut t.text, false)
+        } else if at_own_end_tag(z) {
+            return read_own_end_tag(mut z, mut t)
+        } else {
+            t.text.push("<")
+            z.at += 1
+        }
+    }
+    if !t.text.is_empty() { t.kind = .Text }
+}
+
+/// Where a script is with regard to `<!-- <script> </script> -->`.
+@derive(Copy, Eq)
+priv enum Escape {
+    None
+    /// After `<!--`.
+    Comment
+    /// After `<!-- <script>`. The next `</script>` doesn't end the element.
+    Script
+}
+
+priv fn read_script(mut z: Tokenizer, mut t: Token) {
+    let escape: Escape = .None
+    // how many hyphens are right before the current byte
+    let hyphens: u64 = 0
+    loop {
+        let before = z.at
+        read_until(mut z, mut t.text, '<', if escape is .None { '<' } else { '-' })
+        if z.at > before { hyphens = 0 }
+        // `>` isn't one of the bytes that the text stops at, so look at it here
+        if at_end(z) { break }
+        if z.src[z.at] == '-' {
+            hyphens += 1
+            t.text.push("-")
+            z.at += 1
+            if hyphens >= 2 && peek(z, 0) == '>' && !at_end(z) { escape = .None }
+            continue
+        }
+        hyphens = 0
+        let from = z.at
+        match escape {
+            .None => {
+                if at_own_end_tag(z) { return read_own_end_tag(mut z, mut t) }
+                if follows(z, 1, "!--") {
+                    escape = if peek(z, 4) == '>' { .None } else { .Comment }
+                    hyphens = 2
+                    copy_to(mut z, mut t.text, from + 4)
+                    continue
+                }
+            }
+            .Comment => {
+                if at_own_end_tag(z) { return read_own_end_tag(mut z, mut t) }
+                if follows(z, 1, "script") && ends_name(z.src, from + 7) { escape = .Script }
+            }
+            .Script => {
+                if follows(z, 1, "/script") && ends_name(z.src, from + 8) { escape = .Comment }
+            }
+        }
+        t.text.push("<")
+        z.at += 1
+    }
+    if escape != .None { error(mut z, .EofInScriptHtmlCommentLikeText, z.src.len()) }
+    if !t.text.is_empty() { t.kind = .Text }
+}
+
+priv fn read_plaintext(mut z: Tokenizer, mut t: Token) {
+    // no byte is 0xFF in UTF-8, so this reads to the end
+    read_until(mut z, mut t.text, 0xFF, 0xFF)
+    if !t.text.is_empty() { t.kind = .Text }
+}
+
+priv fn read_cdata(mut z: Tokenizer, mut t: Token) {
+    loop {
+        let i = z.at
+        while i < z.src.len() && z.src[i] != ']' && z.src[i] != 0 && z.src[i] != '\r' { i += 1 }
+        copy_to(mut z, mut t.text, i)
+        if at_end(z) {
+            error(mut z, .EofInCdata, z.at)
+            z.state = .Data
+            break
+        }
+        match z.src[z.at] {
+            '\r' => read_return(mut z, mut t.text)
+            0 => {
+                if t.text.is_empty() {
+                    t.kind = .Null
+                    z.at += 1
+                    return
+                }
+                break
+            }
+            _ => {
+                if peek(z, 1) == ']' && peek(z, 2) == '>' {
+                    z.at += 3
+                    z.state = .Data
+                    break
+                }
+                t.text.push("]")
+                z.at += 1
+            }
+        }
+    }
+    if !t.text.is_empty() { t.kind = .Text }
+}
+
+// Tags
+
+/// Reads a tag from the start of its name.
+priv fn read_tag(mut z: Tokenizer, mut t: Token, kind: Kind) {
+    t.name = read_name(mut z) { c => is_space(c) || c == '/' || c == '>' }
+    let has_attrs = false
+    loop {
+        skip_space(mut z)
+        if at_end(z) {
+            error(mut z, .EofInTag, z.at)
+            return
+        }
+        match z.src[z.at] {
+            '>' => break
+            '/' => {
+                z.at += 1
+                if peek(z, 0) == '>' {
+                    t.self_closing = true
+                    break
+                }
+                if at_end(z) { continue }
+                error(mut z, .UnexpectedSolidusInTag, z.at)
+            }
+            _ => {
+                has_attrs = true
+                read_attr(mut z, mut t)
+            }
+        }
+    }
+    if kind is .EndTag {
+        if has_attrs { error(mut z, .EndTagWithAttributes, z.at) }
+        if t.self_closing { error(mut z, .EndTagWithTrailingSolidus, z.at) }
+        t.attrs.clear()
+        t.self_closing = false
+    }
+    z.at += 1
+    t.kind = kind
+    t.tag = tag_of(t.name)
+}
+
+priv fn read_attr(mut z: Tokenizer, mut t: Token) {
+    let start = z.at
+    let equals_first = z.src[start] == '='
+    if equals_first {
+        error(mut z, .UnexpectedEqualsSignBeforeAttributeName, start)
+        z.at += 1
+    }
+    let name = read_name(mut z) { c => is_space(c) || c == '/' || c == '>' || c == '=' }
+    if equals_first { name = "=$name" }
+    if z.report {
+        for i in start..z.at {
+            if z.src[i] is '"' | '\'' | '<' { error(mut z, .UnexpectedCharacterInAttributeName, i) }
+        }
+    }
+    let is_new = true
+    for a in t.attrs {
+        if a.name == name { is_new = false }
+    }
+    if !is_new { error(mut z, .DuplicateAttribute, z.at) }
+    let value = read_attr_value(mut z)
+    if is_new { t.attrs.push(Attr { name, value }) }
+}
+
+/// Reads `= value`, if an attribute has one.
+priv fn read_attr_value(mut z: Tokenizer) -> str {
+    let value = ""
+    skip_space(mut z)
+    if peek(z, 0) != '=' { return value }
+    z.at += 1
+    skip_space(mut z)
+    let quote = peek(z, 0)
+    if quote == '>' {
+        error(mut z, .MissingAttributeValue, z.at)
+        return value
+    }
+    if quote != '"' && quote != '\'' {
+        read_unquoted(mut z, mut value)
+        return value
+    }
+    z.at += 1
+    loop {
+        read_until(mut z, mut value, quote, '&')
+        if at_end(z) { return value }
+        if z.src[z.at] == quote { break }
+        read_reference(mut z, mut value, true)
+    }
+    z.at += 1
+    if !at_end(z) && !ends_name(z.src, z.at) { error(mut z, .MissingWhitespaceBetweenAttributes, z.at) }
+    value
+}
+
+priv fn read_unquoted(mut z: Tokenizer, mut value: str) {
+    loop {
+        let i = z.at
+        while i < z.src.len() {
+            let c = z.src[i]
+            if is_space(c) || c == '>' || c == '&' || c == 0 { break }
+            if c is '"' | '\'' | '<' | '=' | '`' { error(mut z, .UnexpectedCharacterInUnquotedAttributeValue, i) }
+            i += 1
+        }
+        copy_to(mut z, mut value, i)
+        if at_end(z) { return }
+        match z.src[z.at] {
+            '&' => read_reference(mut z, mut value, true)
+            0 => read_null(mut z, mut value)
+            _ => return
+        }
+    }
+}
+
+// Comments and the like
+
+priv fn read_declaration(mut z: Tokenizer, mut t: Token) {
+    if follows(z, 2, "--") {
+        z.at += 4
+        return read_comment(mut z, mut t)
+    }
+    if follows(z, 2, "doctype") {
+        z.at += 9
+        return read_doctype(mut z, mut t)
+    }
+    if std.bytes.starts_with(z.src[z.at..], "<![CDATA[") {
+        if z.in_foreign {
+            z.at += 9
+            z.state = .Cdata
+            return
+        }
+        error(mut z, .CdataInHtmlContent, z.at + 8)
+    } else {
+        error(mut z, .IncorrectlyOpenedComment, z.at + 2)
+    }
+    z.at += 2
+    read_bogus_comment(mut z, mut t)
+}
+
+/// Reads up to the next `>` as a comment.
+priv fn read_bogus_comment(mut z: Tokenizer, mut t: Token) {
+    read_until(mut z, mut t.text, '>', '>')
+    if !at_end(z) { z.at += 1 }
+    t.kind = .Comment
+}
+
+/// Reads a comment from after its `<!--`.
+priv fn read_comment(mut z: Tokenizer, mut t: Token) {
+    t.kind = .Comment
+    let start = z.at
+    // `<!-->` and `<!--->` are whole comments
+    let opening: u64 = if peek(z, 0) == '-' { 1 } else { 0 }
+    if peek(z, opening) == '>' {
+        error(mut z, .AbruptClosingOfEmptyComment, start + opening)
+        z.at += opening + 1
+        return
+    }
+    loop {
+        read_until(mut z, mut t.text, '-', '<')
+        if at_end(z) { break }
+        if z.src[z.at] == '<' {
+            // `<!--` inside of a comment, unless the comment ends right there
+            if follows(z, 1, "!--") && peek(z, 4) != '>' && z.at + 4 < z.src.len() {
+                error(mut z, .NestedComment, z.at + 4)
+            }
+            t.text.push("<")
+            z.at += 1
+            continue
+        }
+        let hyphens: u64 = 0
+        while peek(z, hyphens) == '-' { hyphens += 1 }
+        let end = z.at + hyphens
+        // the source ends in hyphens or in `--!`, which may be a part of `-->`
+        if end == z.src.len() {
+            copy_to(mut z, mut t.text, end - if hyphens < 2 { hyphens } else { 2 })
+            z.at = end
+            break
+        }
+        if hyphens >= 2 && z.src[end] == '>' {
+            copy_to(mut z, mut t.text, end - 2)
+            z.at = end + 1
+            return
+        }
+        if hyphens >= 2 && z.src[end] == '!' {
+            if end + 1 == z.src.len() {
+                copy_to(mut z, mut t.text, end - 2)
+                z.at = end + 1
+                break
+            }
+            if z.src[end + 1] == '>' {
+                error(mut z, .IncorrectlyClosedComment, end + 1)
+                copy_to(mut z, mut t.text, end - 2)
+                z.at = end + 2
+                return
+            }
+        }
+        copy_to(mut z, mut t.text, end)
+    }
+    error(mut z, .EofInComment, z.at)
+}
+
+/// Reads a processing instruction from its `<?`.
+priv fn read_processing_instruction(mut z: Tokenizer, mut t: Token) {
+    let start = z.at + 1
+    if !z.processing_instructions {
+        error(mut z, .UnexpectedQuestionMarkInsteadOfTagName, start)
+        z.at = start
+        return read_bogus_comment(mut z, mut t)
+    }
+    let i = start + 1
+    while i < z.src.len() && (std.text.is_ascii_alnum(z.src[i]) || z.src[i] == '-' || z.src[i] == '_') { i += 1 }
+    let target = z.text[start + 1..i].clone()
+    let first = peek(z, 2)
+    if start + 1 == z.src.len() || (i == z.src.len() && (first == '_' || std.text.is_ascii_alpha(first))) {
+        error(mut z, .EofInProcessingInstruction, z.src.len())
+        z.at = z.src.len()
+        return
+    }
+    let problem: Option<Error> = if first != '_' && !std.text.is_ascii_alpha(first) {
+        .Some(Error { code: .InvalidFirstCharacterOfProcessingInstructionTarget, at: start + 1 })
+    } else if !is_space(z.src[i]) && z.src[i] != '?' && z.src[i] != '>' {
+        .Some(Error { code: .InvalidProcessingInstructionTarget, at: i })
+    } else if std.text.eq_ignore_ascii_case(target, "xml") || std.text.eq_ignore_ascii_case(target, "xml-stylesheet") {
+        .Some(Error { code: .DisallowedProcessingInstructionTarget, at: i })
+    } else {
+        .None
+    }
+    if problem is .Some(e) {
+        error(mut z, e.code, e.at)
+        z.at = start
+        return read_bogus_comment(mut z, mut t)
+    }
+    z.at = i
+    skip_space(mut z)
+    read_until(mut z, mut t.text, '>', '>')
+    if at_end(z) {
+        error(mut z, .EofInProcessingInstruction, z.at)
+        return
+    }
+    // `?>` is an end too
+    if z.src[z.at - 1] == '?' && z.at > i { t.text = t.text[..t.text.len() - 1].clone() }
+    z.at += 1
+    t.kind = .ProcessingInstruction
+    t.name = target
+}
+
+// Doctypes
+
+/// Reads a doctype from after its `<!DOCTYPE`.
+priv fn read_doctype(mut z: Tokenizer, mut t: Token) {
+    t.kind = .Doctype
+    if !at_end(z) && !is_space(z.src[z.at]) && z.src[z.at] != '>' {
+        error(mut z, .MissingWhitespaceBeforeDoctypeName, z.at)
+    }
+    skip_space(mut z)
+    if peek(z, 0) == '>' {
+        error(mut z, .MissingDoctypeName, z.at)
+        t.force_quirks = true
+        z.at += 1
+        return
+    }
+    if at_end(z) { return end_in_doctype(mut z, mut t) }
+    t.name = read_name(mut z) { c => is_space(c) || c == '>' }
+    skip_space(mut z)
+    if at_end(z) { return end_in_doctype(mut z, mut t) }
+    if z.src[z.at] == '>' {
+        z.at += 1
+        return
+    }
+    if follows(z, 0, "public") {
+        z.at += 6
+        if !read_id(mut z, mut t, true) { return }
+        let spaced = is_space(peek(z, 0))
+        skip_space(mut z)
+        if at_end(z) { return end_in_doctype(mut z, mut t) }
+        if z.src[z.at] == '>' {
+            z.at += 1
+            return
+        }
+        if !spaced && z.src[z.at] is '"' | '\'' {
+            error(mut z, .MissingWhitespaceBetweenDoctypePublicAndSystemIdentifiers, z.at)
+        }
+        if !read_quoted_id(mut z, mut t, false) { return }
+    } else if follows(z, 0, "system") {
+        z.at += 6
+        if !read_id(mut z, mut t, false) { return }
+    } else {
+        error(mut z, .InvalidCharacterSequenceAfterDoctypeName, z.at)
+        t.force_quirks = true
+        return read_bogus_doctype(mut z)
+    }
+    skip_space(mut z)
+    if at_end(z) { return end_in_doctype(mut z, mut t) }
+    if z.src[z.at] != '>' {
+        error(mut z, .UnexpectedCharacterAfterDoctypeSystemIdentifier, z.at)
+        return read_bogus_doctype(mut z)
+    }
+    z.at += 1
+}
+
+priv fn end_in_doctype(mut z: Tokenizer, mut t: Token) {
+    error(mut z, .EofInDoctype, z.at)
+    t.force_quirks = true
+}
+
+/// Skips the rest of a doctype.
+priv fn read_bogus_doctype(mut z: Tokenizer) {
+    let ignored = ""
+    read_until(mut z, mut ignored, '>', '>')
+    if !at_end(z) { z.at += 1 }
+}
+
+/// Reads an identifier from after `PUBLIC` or `SYSTEM`. The answer is false if the doctype ended.
+priv fn read_id(mut z: Tokenizer, mut t: Token, is_public: bool) -> bool {
+    if peek(z, 0) is '"' | '\'' {
+        error(mut z, if is_public { .MissingWhitespaceAfterDoctypePublicKeyword } else { .MissingWhitespaceAfterDoctypeSystemKeyword }, z.at)
+    }
+    skip_space(mut z)
+    if peek(z, 0) == '>' {
+        error(mut z, if is_public { .MissingDoctypePublicIdentifier } else { .MissingDoctypeSystemIdentifier }, z.at)
+        t.force_quirks = true
+        z.at += 1
+        return false
+    }
+    read_quoted_id(mut z, mut t, is_public)
+}
+
+/// Reads an identifier from its quote. The answer is false if the doctype ended.
+priv fn read_quoted_id(mut z: Tokenizer, mut t: Token, is_public: bool) -> bool {
+    if at_end(z) {
+        end_in_doctype(mut z, mut t)
+        return false
+    }
+    let quote = z.src[z.at]
+    if quote != '"' && quote != '\'' {
+        error(mut z, if is_public { .MissingQuoteBeforeDoctypePublicIdentifier } else { .MissingQuoteBeforeDoctypeSystemIdentifier }, z.at)
+        t.force_quirks = true
+        read_bogus_doctype(mut z)
+        return false
+    }
+    z.at += 1
+    let id = ""
+    read_until(mut z, mut id, quote, '>')
+    if is_public { t.public_id = .Some(id) } else { t.system_id = .Some(id) }
+    if at_end(z) {
+        end_in_doctype(mut z, mut t)
+        return false
+    }
+    let closed = z.src[z.at] == quote
+    if !closed {
+        error(mut z, if is_public { .AbruptDoctypePublicIdentifier } else { .AbruptDoctypeSystemIdentifier }, z.at)
+        t.force_quirks = true
+    }
+    z.at += 1
+    closed
+}
+
+// Character references
+
+/// Reads a character reference from its `&`, which is only text if none follows.
+priv fn read_reference(mut z: Tokenizer, mut out: str, in_attr: bool) {
+    let c = peek(z, 1)
+    if c == '#' { return read_numeric_reference(mut z, mut out) }
+    if !std.text.is_ascii_alnum(c) {
+        out.push("&")
+        z.at += 1
+        return
+    }
+    if find_entity(z.src, z.at + 1) is .Some(found) {
+        let end = z.at + 1 + entity_length(found)
+        let closed = z.src[end - 1] == ';'
+        // `?a=1&copy=2` in an attribute is a link and has no copyright sign
+        let is_text = in_attr && !closed && end < z.src.len() && (z.src[end] == '=' || std.text.is_ascii_alnum(z.src[end]))
+        if is_text {
+            copy_to(mut z, mut out, end)
+            return
+        }
+        if !closed { error(mut z, .MissingSemicolonAfterCharacterReference, end) }
+        out.push(ENTITY_TEXTS[ENTITY_TEXTS_AT[found].to_u64()..ENTITY_TEXTS_AT[found + 1].to_u64()])
+        z.at = end
+        return
+    }
+    let end = z.at + 1
+    while end < z.src.len() && std.text.is_ascii_alnum(z.src[end]) { end += 1 }
+    if end < z.src.len() && z.src[end] == ';' { error(mut z, .UnknownNamedCharacterReference, end) }
+    copy_to(mut z, mut out, end)
+}
+
+/// Which entity has the longest name that the source has at `from`.
+priv fn find_entity(src: [u8], from: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    // the names from `low` up to `high` start with the bytes read so far
+    let low: u64 = 0
+    let high = ENTITY_COUNT
+    let n: u64 = 0
+    while from + n < src.len() {
+        let c = src[from + n]
+        low = first_entity(low, high, n, c)
+        high = first_entity(low, high, n, c + 1)
+        if low == high { break }
+        n += 1
+        if entity_length(low) == n { found = .Some(low) }
+    }
+    found
+}
+
+/// The length of an entity's name.
+priv fn entity_length(i: u64) -> u64 { (ENTITY_NAMES_AT[i + 1] - ENTITY_NAMES_AT[i]).to_u64() }
+
+/// The first of the names from `low` up to `high` whose byte `n` is at least `c`. They're the same before `n`.
+priv fn first_entity(low: u64, high: u64, n: u64, c: u8) -> u64 {
+    loop (low: u64 = low, high: u64 = high) {
+        if low == high { break low }
+        let mid = (low + high) / 2
+        let before = entity_length(mid) <= n || ENTITY_NAMES.byte(ENTITY_NAMES_AT[mid].to_u64() + n) < c
+        if before { continue(mid + 1, high) }
+        continue(low, mid)
+    }
+}
+
+priv fn read_numeric_reference(mut z: Tokenizer, mut out: str) {
+    let is_hex = peek(z, 2) is 'x' | 'X'
+    let first = z.at + if is_hex { 3 } else { 2 }
+    let i = first
+    let value: u32 = 0
+    while i < z.src.len() {
+        let c = z.src[i]
+        if !(if is_hex { std.text.is_ascii_hexdigit(c) } else { std.text.is_ascii_digit(c) }) { break }
+        let digit = if c <= '9' { c - '0' } else { std.text.ascii_lower(c) - 'a' + 10 }
+        // any value past the last character is as good as another
+        if value <= 0x10FFFF { value = value * (if is_hex { 16 } else { 10 }) + digit.to_u32() }
+        i += 1
+    }
+    if i == first {
+        error(mut z, .AbsenceOfDigitsInNumericCharacterReference, i)
+        copy_to(mut z, mut out, i)
+        return
+    }
+    let closed = i < z.src.len() && z.src[i] == ';'
+    if !closed { error(mut z, .MissingSemicolonAfterCharacterReference, i) }
+    z.at = if closed { i + 1 } else { i }
+    let (character, problem) = referenced_character(value)
+    if problem is .Some(code) { error(mut z, code, z.at) }
+    std.text.push_scalar(mut out, character)
+}
+
+/// What a numeric reference stands for, and what is wrong with it.
+priv fn referenced_character(value: u32) -> (u32, Option<Code>) {
+    if value == 0 { return (0xFFFD, .Some(.NullCharacterReference)) }
+    if value > 0x10FFFF { return (0xFFFD, .Some(.CharacterReferenceOutsideUnicodeRange)) }
+    if value >= 0xD800 && value <= 0xDFFF { return (0xFFFD, .Some(.SurrogateCharacterReference)) }
+    if is_noncharacter(value) { return (value, .Some(.NoncharacterCharacterReference)) }
+    if value == 0x0D || is_control(value) {
+        let shown = if value >= 0x80 { WINDOWS_1252[(value - 0x80).to_u64()] } else { value }
+        return (shown, .Some(.ControlCharacterReference))
+    }
+    (value, .None)
+}
+
+/// What references to U+0080 up to U+009F stand for. Old pages wrote Windows-1252 that way.
+priv const WINDOWS_1252: [u32; 32] = [
+    0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x8D, 0x017D, 0x8F,
+    0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x9D, 0x017E, 0x0178,
+]
+
+/// Whether `c` is a control character other than whitespace.
+priv fn is_control(c: u32) -> bool {
+    (c < 0x20 && c != 0x09 && c != 0x0A && c != 0x0C && c != 0x0D) || (c >= 0x7F && c <= 0x9F)
+}
+
+priv fn is_noncharacter(c: u32) -> bool {
+    (c >= 0xFDD0 && c <= 0xFDEF) || (c & 0xFFFE) == 0xFFFE
+}
+
+/// Reports the characters that shouldn't be in any document.
+priv fn check_input(source: str, mut errors: Vec<Error>) {
+    let at: u64 = 0
+    while at < source.len() {
+        let decoded = std.text.decode_char(source, at)
+        let c: u32 = decoded.c
+        if c != 0 && is_control(c) { errors.push(Error { code: .ControlCharacterInInputStream, at }) }
+        if is_noncharacter(c) { errors.push(Error { code: .NoncharacterInInputStream, at }) }
+        at += decoded.len
+    }
+}

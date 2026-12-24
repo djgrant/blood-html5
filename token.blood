@@ -1,0 +1,85 @@
+namespace html5
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    StartTag
+    EndTag
+    Text
+    /// A U+0000 character. What it becomes depends on where it is.
+    Null
+    Comment
+    ProcessingInstruction
+    Doctype
+    Eof
+}
+
+/// The namespace of an attribute, for the few that have one in SVG and MathML.
+@derive(Copy, Eq, Show)
+pub enum AttrNs {
+    None
+    Xlink
+    Xml
+    Xmlns
+}
+
+@derive(Eq, Show)
+pub struct Attr {
+    /// The name without its namespace's prefix: `href` for `xlink:href` in an SVG element.
+    pub name: str
+    pub value: str
+    pub ns: AttrNs = .None
+}
+
+/// A piece of the source. The tokenizer fills in the same one again and again.
+pub struct Token {
+    pub kind: Kind
+    /// The byte of the source where the token starts.
+    pub at: u64
+    /// The name of a tag or doctype, or the target of a processing instruction.
+    pub name: str
+    pub tag: Tag
+    pub attrs: Vec<Attr>
+    pub self_closing: bool
+    /// Text, or what a comment or processing instruction contains.
+    pub text: str
+    pub public_id: Option<str>
+    pub system_id: Option<str>
+    /// Whether a doctype is so broken that the document is in quirks mode.
+    pub force_quirks: bool
+}
+
+pub fn Token.new() -> Token {
+    Token {
+        kind: .Eof
+        at: 0
+        name: ""
+        tag: .Other
+        attrs: []
+        self_closing: false
+        text: ""
+        public_id: .None
+        system_id: .None
+        force_quirks: false
+    }
+}
+
+priv fn reset(mut t: Token, at: u64) {
+    t.kind = .Eof
+    t.at = at
+    t.name = ""
+    t.tag = .Other
+    t.attrs.clear()
+    t.self_closing = false
+    t.text = ""
+    t.public_id = .None
+    t.system_id = .None
+    t.force_quirks = false
+}
+
+/// The value of an attribute without a namespace.
+pub fn Token.attr(t: Token, name: str) -> Option<str> {
+    for a in t.attrs {
+        if a.ns == .None && a.name == name { return .Some(a.value.clone()) }
+    }
+    .None
+}

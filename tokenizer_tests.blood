@@ -1,0 +1,314 @@
+namespace html5
+
+// The tokenizer tests of https://github.com/html5lib/html5lib-tests, which are in tests/data/tokenizer.
+
+/// A token as a line of text.
+priv fn show_token(t: Token) -> str {
+    match t.kind {
+        .StartTag => {
+            // the tests have attributes in no order
+            let attrs: Vec<str> = [" ${a.name}=[${a.value}]" for a in t.attrs]
+            attrs.sort()
+            let slash = if t.self_closing { " /" } else { "" }
+            "<${t.name}${std.text.join(attrs, "")}$slash>"
+        }
+        .EndTag => "</${t.name}>"
+        .Text => "text[${t.text}]"
+        .Null => "text[\u{0}]"
+        .Comment => "comment[${t.text}]"
+        .ProcessingInstruction => "pi[${t.name}|${t.text}]"
+        .Doctype => {
+            let name = if t.name.is_empty() { "null" } else { t.name.clone() }
+            "doctype[$name|${show_id(t.public_id)}|${show_id(t.system_id)}|${!t.force_quirks}]"
+        }
+        .Eof => "eof"
+    }
+}
+
+priv fn show_id(id: Option<str>) -> str {
+    if id is .Some(s) { "[$s]" } else { "null" }
+}
+
+/// Joins texts that follow each other, as the tests have them.
+priv fn join_texts(tokens: Vec<str>) -> str {
+    std.text.join(tokens, "\n").replace("]\ntext[", "")
+}
+
+/// Undoes the second layer of `\uXXXX` that some tests have. `.None` if half of a pair is on its own, which
+/// can't be in a `str`.
+priv fn unescape(s: str) -> Option<str> {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '\\' && i + 5 < s.len() && s.byte(i + 1) == 'u' {
+            let at = i + 2
+            let unit = std.bytes.parse_u64(s[i + 2..i + 6], 16, mut 0) catch { _ => 0xD800 }
+            if unit >= 0xD800 && unit <= 0xDFFF { return .None }
+            std.text.push_scalar(mut out, unit.to_u32())
+            i = at + 4
+        } else {
+            let d = std.text.decode_char(s, i)
+            out.push(s[i..i + d.len])
+            i += d.len
+        }
+    }
+    .Some(out)
+}
+
+priv fn state_named(name: str) -> State {
+    match name {
+        "RCDATA state" => .Rcdata
+        "RAWTEXT state" => .Rawtext
+        "Script data state" => .ScriptData
+        "PLAINTEXT state" => .Plaintext
+        "CDATA section state" => .Cdata
+        _ => .Data
+    }
+}
+
+/// Where the byte `at` is, as `line:column`, both from 1. Columns count UTF-16 units.
+priv fn place(source: str, at: u64) -> str {
+    let line: u64 = 1
+    let column: u64 = 1
+    let i: u64 = 0
+    while i < at && i < source.len() {
+        let c = source.byte(i)
+        if c == '\n' || (c == '\r' && !(i + 1 < source.len() && source.byte(i + 1) == '\n')) {
+            line += 1
+            column = 1
+        } else if c >= 0xF0 {
+            column += 2
+        } else if (c & 0xC0) != 0x80 {
+            column += 1
+        }
+        i += 1
+    }
+    "$line:$column"
+}
+
+/// Every token of `source`, and every error.
+priv fn tokens_and_errors(source: str, state: State, last_start_tag: str) -> (str, str) {
+    let z = Tokenizer.new(source, Options { errors: true })
+    z.state = state
+    z.last_start_tag = last_start_tag.clone()
+    let t = Token.new()
+    let shown: Vec<str> = []
+    loop {
+        z.next(mut t)
+        if t.kind is .Eof { break }
+        shown.push(show_token(t))
+    }
+    let errors: Vec<str> = ["${e.code.name()}@${place(source, e.at)}" for e in z.errors]
+    errors.sort()
+    (join_texts(shown), std.text.join(errors, " "))
+}
+
+/// Text from a test, or `.None` if it can't be in a `str`.
+priv fn test_text(c: std.json.Cursor, escaped: bool) -> Option<str> {
+    let s = try { c.as_str()? } catch { _ => return .None }
+    if escaped { unescape(s) } else { .Some(s) }
+}
+
+/// What the test says a token is, as `show_token` writes it.
+priv fn expected_token(c: std.json.Cursor, escaped: bool) -> Option<str> fails { std.json.Bad } {
+    let kind = c.index(0)?.as_str()?
+    let name = if c.index(1)?.kind()? is .Null { "null" } else { test_text(c.index(1)?, escaped)? }
+    .Some(match kind {
+        "StartTag" => {
+            let attrs: Vec<str> = []
+            let members = c.index(2)?
+            while members.next_field()? is .Some(member) {
+                let quoted = "\"${std.text.from_utf8_lossy(member.key_raw)}\""
+                let key = test_text(std.json.Cursor.new(quoted), escaped)?
+                attrs.push(" $key=[${test_text(member.value, escaped)?}]")
+            }
+            attrs.sort()
+            let slash = if (try { c.index(3)?.as_bool()? } catch { _ => false }) { " /" } else { "" }
+            "<$name${std.text.join(attrs, "")}$slash>"
+        }
+        "EndTag" => "</$name>"
+        "Character" => "text[$name]"
+        "Comment" => "comment[$name]"
+        "ProcessingInstruction" => "pi[$name|${test_text(c.index(2)?, escaped)?}]"
+        "DOCTYPE" => {
+            let ids: Vec<str> = []
+            for i in 2..4 {
+                let id = c.index(i)?
+                ids.push(if id.kind()? is .Null { "null" } else { "[${test_text(id, escaped)?}]" })
+            }
+            "doctype[$name|${ids[0]}|${ids[1]}|${c.index(4)?.as_bool()?}]"
+        }
+        _ => return .None
+    })
+}
+
+/// Adds to `failures` if `got` isn't what a test wants.
+priv fn compare(label: str, got: str, want: str, mut failures: str) {
+    if got != want { failures.push("\n$label\n  got:  $got\n  want: $want") }
+}
+
+/// Runs the tests of a file. The answer is how many ran and how many can't, as they aren't Unicode text.
+priv fn run_token_tests(file: str) -> (u64, u64) needs { std.sys.Fs, std.sys.Stdio, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let json = std.sys.Fs.read_text("tests/data/tokenizer/$file")?
+    let ran: u64 = 0
+    let skipped: u64 = 0
+    let failures = ""
+    let tests = std.json.Cursor.new(json).field("tests")?
+    while tests.next_elem()? is .Some(item) {
+        let escaped = item.bool_or("doubleEscaped", false)?
+        let source = test_text(item.field("input")?, escaped)
+        let expected: Vec<str> = []
+        let valid = source.is_some()
+        let output = item.field("output")?
+        while output.next_elem()? is .Some(token) {
+            match expected_token(token, escaped)? {
+                .Some(shown) => expected.push(shown)
+                .None => { valid = false }
+            }
+        }
+        let .Some(source) = source else {
+            skipped += 1
+            continue
+        }
+        if !valid {
+            skipped += 1
+            continue
+        }
+        let errors: Vec<str> = []
+        if item.opt_field("errors")? is .Some(list) {
+            while list.next_elem()? is .Some(e) {
+                errors.push("${e.field("code")?.as_str()?}@${e.field("line")?.as_u64()?}:${e.field("col")?.as_u64()?}")
+            }
+        }
+        errors.sort()
+        let states: Vec<str> = []
+        if item.opt_field("initialStates")? is .Some(list) {
+            while list.next_elem()? is .Some(s) { states.push(s.as_str()?) }
+        } else {
+            states.push("Data state")
+        }
+        let last_start_tag = item.str_or("lastStartTag", "")?
+        for state in states {
+            let (tokens, found) = tokens_and_errors(source, state_named(state), last_start_tag)
+            let label = "$file, ${item.field("description")?.as_str()?}, $state"
+            compare(label, tokens, join_texts(expected), mut failures)
+            // for `<?a a` and the like, test3.test has the column where `<?a` would end
+            let has_wrong_column = file == "test3.test" && source.starts_with("<?") && source.len() > 3
+                && found.starts_with("eof-in-processing-instruction")
+            if !has_wrong_column {
+                compare("$label, errors", found, std.text.join(errors, " "), mut failures)
+            }
+            ran += 1
+        }
+    }
+    if !failures.is_empty() {
+        std.sys.Stdio.eprintln(failures)
+        std.test.fail_msg("$file: ${failures.split("  got:").len() - 1} differences")
+    }
+    (ran, skipped)
+}
+
+test "tokenizer: contentModelFlags.test" {
+    provide { std.sys.Host } {
+        let (ran, skipped) = run_token_tests("contentModelFlags.test")?
+        assert ran > 0
+        assert skipped == 0
+    }
+}
+
+test "tokenizer: domjs.test" {
+    provide { std.sys.Host } {
+        let (ran, skipped) = run_token_tests("domjs.test")?
+        assert ran > 0
+        assert skipped == 0
+    }
+}
+
+test "tokenizer: entities.test" {
+    provide { std.sys.Host } {
+        let (ran, skipped) = run_token_tests("entities.test")?
+        assert ran > 0
+        assert skipped == 0
+    }
+}
+
+test "tokenizer: escapeFlag.test" {
+    provide { std.sys.Host } {
+        let (ran, skipped) = run_token_tests("escapeFlag.test")?
+        assert ran > 0
+        assert skipped == 0
+    }
+}
+
+test "tokenizer: namedEntities.test" {
+    provide { std.sys.Host } {
+        let (ran, skipped) = run_token_tests("namedEntities.test")?
+        assert ran > 0
+        assert skipped == 0
+    }
+}
+
+test "tokenizer: numericEntities.test" {
+    provide { std.sys.Host } {
+        let (ran, skipped) = run_token_tests("numericEntities.test")?
+        assert ran > 0
+        assert skipped == 0
+    }
+}
+
+test "tokenizer: pendingSpecChanges.test" {
+    provide { std.sys.Host } {
+        let (ran, skipped) = run_token_tests("pendingSpecChanges.test")?
+        assert ran > 0
+        assert skipped == 0
+    }
+}
+
+test "tokenizer: test1.test" {
+    provide { std.sys.Host } {
+        let (ran, skipped) = run_token_tests("test1.test")?
+        assert ran > 0
+        assert skipped == 0
+    }
+}
+
+test "tokenizer: test2.test" {
+    provide { std.sys.Host } {
+        let (ran, skipped) = run_token_tests("test2.test")?
+        assert ran > 0
+        assert skipped == 0
+    }
+}
+
+test "tokenizer: test3.test" {
+    provide { std.sys.Host } {
+        let (ran, skipped) = run_token_tests("test3.test")?
+        assert ran > 0
+        assert skipped == 0
+    }
+}
+
+test "tokenizer: test4.test" {
+    provide { std.sys.Host } {
+        let (ran, skipped) = run_token_tests("test4.test")?
+        assert ran > 0
+        assert skipped == 0
+    }
+}
+
+test "tokenizer: unicodeChars.test" {
+    provide { std.sys.Host } {
+        let (ran, skipped) = run_token_tests("unicodeChars.test")?
+        assert ran > 0
+        assert skipped == 0
+    }
+}
+
+test "tokenizer: unicodeCharsProblematic.test" {
+    provide { std.sys.Host } {
+        let (ran, skipped) = run_token_tests("unicodeCharsProblematic.test")?
+        assert ran > 0
+        // these have half of a surrogate pair
+        assert skipped == 4
+    }
+}

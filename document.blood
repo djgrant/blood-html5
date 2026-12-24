@@ -1,0 +1,191 @@
+namespace html5
+
+/// The namespace of an element.
+@derive(Copy, Eq, Show)
+pub enum Ns {
+    Html
+    Svg
+    MathMl
+}
+
+@derive(Copy, Eq, Show)
+pub enum NodeKind {
+    Document
+    /// The root of `parse_fragment`, or the contents of a `<template>`.
+    Fragment
+    Doctype
+    Element
+    Text
+    Comment
+    ProcessingInstruction
+}
+
+/// Whether styles follow the rules of old browsers. An old or missing doctype asks for that.
+@derive(Copy, Eq, Show)
+pub enum Quirks {
+    No
+    Limited
+    Yes
+}
+
+/// Stands for "no node" in the links of a `Node`.
+priv const NONE: u32 = 0xFFFF_FFFF
+
+struct Node {
+    kind: NodeKind
+    ns: Ns
+    tag: Tag
+    /// The name of an element or doctype, or the target of a processing instruction.
+    name: str
+    /// Text, or what a comment or processing instruction contains.
+    text: str
+    attrs: Vec<Attr>
+    parent: u32
+    first: u32
+    last: u32
+    previous: u32
+    next: u32
+    /// From a `<template>` to its contents, and back.
+    other: u32
+}
+
+/// A parsed document or fragment. A node is a number, and the root is 0. The numbers of a document go from 0
+/// up to `count()`, but a few of those nodes may not be in the tree.
+pub struct Document {
+    pub quirks: Quirks
+    /// The doctype's identifiers, or empty texts.
+    pub public_id: str
+    pub system_id: str
+    /// What is wrong with the source, if the options asked for that.
+    pub errors: Vec<Error>
+    priv nodes: Vec<Node>
+    priv scripting: bool
+}
+
+priv fn new_document(root: NodeKind, scripting: bool) -> Document {
+    let document = Document { quirks: .No, public_id: "", system_id: "", errors: [], nodes: [], scripting }
+    let _ = document.add(root, "", "")
+    document
+}
+
+// Reading a document
+
+pub fn Document.root(d: Document) -> u32 { 0 }
+
+pub fn Document.count(d: Document) -> u32 { d.nodes.len().to_u32() }
+
+pub fn Document.kind(d: Document, node: u32) -> NodeKind { d.nodes[node.to_u64()].kind }
+
+pub fn Document.is_element(d: Document, node: u32) -> bool { d.kind(node) is .Element }
+
+pub fn Document.ns(d: Document, node: u32) -> Ns { d.nodes[node.to_u64()].ns }
+
+/// The element's name if the parser treats it specially, for fast comparisons.
+pub fn Document.tag(d: Document, node: u32) -> Tag { d.nodes[node.to_u64()].tag }
+
+/// The name of an element or doctype, or the target of a processing instruction. It's empty for others.
+pub fn Document.name(d: Document, node: u32) -> view str { d.nodes[node.to_u64()].name }
+
+/// Text, or what a comment or processing instruction contains. It's empty for others.
+pub fn Document.text(d: Document, node: u32) -> view str { d.nodes[node.to_u64()].text }
+
+pub fn Document.attrs(d: Document, node: u32) -> [Attr] { d.nodes[node.to_u64()].attrs }
+
+/// The value of an attribute without a namespace.
+pub fn Document.attr(d: Document, node: u32, name: str) -> Option<str> {
+    for a in d.attrs(node) {
+        if a.ns == .None && a.name == name { return .Some(a.value.clone()) }
+    }
+    .None
+}
+
+pub fn Document.parent(d: Document, node: u32) -> Option<u32> { some_node(d.nodes[node.to_u64()].parent) }
+
+pub fn Document.first_child(d: Document, node: u32) -> Option<u32> { some_node(d.nodes[node.to_u64()].first) }
+
+pub fn Document.last_child(d: Document, node: u32) -> Option<u32> { some_node(d.nodes[node.to_u64()].last) }
+
+pub fn Document.previous(d: Document, node: u32) -> Option<u32> { some_node(d.nodes[node.to_u64()].previous) }
+
+pub fn Document.next(d: Document, node: u32) -> Option<u32> { some_node(d.nodes[node.to_u64()].next) }
+
+/// The contents of a `<template>`, which is a `.Fragment`. They aren't its children.
+pub fn Document.contents(d: Document, node: u32) -> Option<u32> {
+    if d.is_element(node) { some_node(d.nodes[node.to_u64()].other) } else { .None }
+}
+
+/// The `<template>` that a `.Fragment` is the contents of.
+pub fn Document.host(d: Document, node: u32) -> Option<u32> {
+    if d.is_element(node) { .None } else { some_node(d.nodes[node.to_u64()].other) }
+}
+
+priv fn some_node(link: u32) -> Option<u32> {
+    if link == NONE { .None } else { .Some(link) }
+}
+
+// Building a document
+
+/// Adds a node that isn't in the tree yet.
+fn Document.add(mut d: Document, kind: NodeKind, move name: str, move text: str) -> u32 {
+    let node = d.count()
+    d.nodes.push(Node {
+        kind
+        ns: .Html
+        tag: .Other
+        name
+        text
+        attrs: []
+        parent: NONE
+        first: NONE
+        last: NONE
+        previous: NONE
+        next: NONE
+        other: NONE
+    })
+    node
+}
+
+/// Puts a node that has no parent before a child of `parent`, or after all of them if `before` is `NONE`.
+priv fn insert_node(mut d: Document, node: u32, parent: u32, before: u32) {
+    let previous = if before == NONE { d.nodes[parent.to_u64()].last } else { d.nodes[before.to_u64()].previous }
+    d.nodes[node.to_u64()].parent = parent
+    d.nodes[node.to_u64()].previous = previous
+    d.nodes[node.to_u64()].next = before
+    if previous == NONE { d.nodes[parent.to_u64()].first = node } else { d.nodes[previous.to_u64()].next = node }
+    if before == NONE { d.nodes[parent.to_u64()].last = node } else { d.nodes[before.to_u64()].previous = node }
+}
+
+/// Takes a node out of its parent, if it has one.
+priv fn detach_node(mut d: Document, node: u32) {
+    let parent = d.nodes[node.to_u64()].parent
+    if parent == NONE { return }
+    let previous = d.nodes[node.to_u64()].previous
+    let next = d.nodes[node.to_u64()].next
+    if previous == NONE { d.nodes[parent.to_u64()].first = next } else { d.nodes[previous.to_u64()].next = next }
+    if next == NONE { d.nodes[parent.to_u64()].last = previous } else { d.nodes[next.to_u64()].previous = previous }
+    d.nodes[node.to_u64()].parent = NONE
+    d.nodes[node.to_u64()].previous = NONE
+    d.nodes[node.to_u64()].next = NONE
+}
+
+/// Moves the children of `from` to the end of `to`.
+priv fn move_children(mut d: Document, from: u32, to: u32) {
+    let child = d.nodes[from.to_u64()].first
+    while child != NONE {
+        let next = d.nodes[child.to_u64()].next
+        detach_node(mut d, child)
+        insert_node(mut d, child, to, NONE)
+        child = next
+    }
+}
+
+/// Inserts text, as a part of the text node before it if there is one.
+priv fn insert_text(mut d: Document, text: str, parent: u32, before: u32) {
+    let previous = if before == NONE { d.nodes[parent.to_u64()].last } else { d.nodes[before.to_u64()].previous }
+    if previous != NONE && d.kind(previous) is .Text {
+        d.nodes[previous.to_u64()].text.push(text)
+    } else {
+        let node = d.add(.Text, "", text.clone())
+        insert_node(mut d, node, parent, before)
+    }
+}

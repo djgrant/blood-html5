@@ -1,0 +1,642 @@
+/// The state of the tree construction stage, and the steps that its rules share:
+/// https://html.spec.whatwg.org/multipage/parsing.html#tree-construction
+///
+/// The rules are in rules.blood.
+namespace html5
+
+/// The insertion mode.
+@derive(Copy, Eq, Show)
+enum Mode {
+    Initial
+    BeforeHtml
+    BeforeHead
+    InHead
+    InHeadNoscript
+    AfterHead
+    InBody
+    Text
+    InTable
+    InTableText
+    InCaption
+    InColumnGroup
+    InTableBody
+    InRow
+    InCell
+    InTemplate
+    AfterBody
+    InFrameset
+    AfterFrameset
+    AfterAfterBody
+    AfterAfterFrameset
+}
+
+/// Whether a rule is done with the token, or the token goes to the rules of the mode that is now set.
+@derive(Copy, Eq)
+enum Next {
+    Done
+    Again
+}
+
+/// An element that hasn't ended.
+@derive(Copy)
+struct Open {
+    node: u32
+    ns: Ns
+    tag: Tag
+    /// Whether html in this SVG or MathML element is parsed as html.
+    takes_html: bool
+}
+
+/// An entry in the list of active formatting elements: an element such as `<b>`, or a marker, which has the
+/// node `NONE`.
+@derive(Copy)
+struct Formatting {
+    node: u32
+    tag: Tag
+}
+
+/// Where a node goes: before a child of `parent`, or after all of them if `before` is `NONE`.
+@derive(Copy)
+struct Place {
+    parent: u32
+    before: u32
+}
+
+/// How far up "in scope" looks.
+@derive(Copy, Eq)
+enum Scope {
+    Default
+    ListItem
+    Button
+    Table
+}
+
+struct Builder {
+    document: Document
+    errors: Vec<Error>
+    /// How the tokenizer has to go on, if that changes.
+    next_state: Option<State>
+    mode: Mode
+    /// The mode to go back to from `.Text` or `.InTableText`.
+    original_mode: Mode
+    template_modes: Vec<Mode>
+    /// The first is always the `<html>` element.
+    open: Vec<Open>
+    formatting: Vec<Formatting>
+    html: u32
+    head: Option<u32>
+    form: Option<u32>
+    /// The element that a fragment is parsed inside of.
+    context: Option<Open>
+    /// Whether a `<frameset>` may still take the place of the body.
+    frameset_ok: bool
+    /// Whether nodes that a table can't contain go before the table.
+    foster_parenting: bool
+    /// Whether a line feed right after this tag is left out, as in `<pre>`.
+    skip_newline: bool
+    /// Text in a table, until it's known whether it's only whitespace.
+    table_text: str
+    /// Whether the text of the token is only whitespace.
+    blank: bool
+    /// Whether the `/` of a self-closing tag did something.
+    acknowledged: bool
+    scripting: bool
+    report: bool
+    iframe_srcdoc: bool
+}
+
+fn Builder.new(options: Options) -> Builder {
+    Builder {
+        document: new_document(.Document, options.scripting)
+        errors: []
+        next_state: .None
+        mode: .Initial
+        original_mode: .Initial
+        template_modes: []
+        open: []
+        formatting: []
+        html: NONE
+        head: .None
+        form: .None
+        context: .None
+        frameset_ok: true
+        foster_parenting: false
+        skip_newline: false
+        table_text: ""
+        blank: false
+        acknowledged: false
+        scripting: options.scripting
+        report: options.errors
+        iframe_srcdoc: options.iframe_srcdoc
+    }
+}
+
+fn Builder.for_fragment(context: Context, options: Options) -> Builder {
+    let b = Builder.new(options)
+    b.document.quirks = context.quirks
+    let tag = tag_of(std.text.ascii_lower_str(context.name))
+    b.context = .Some(Open { node: NONE, ns: context.ns, tag, takes_html: takes_html(context.ns, tag, context.attrs) })
+    // the root is a node that is never open, so this only says that there is a form
+    if context.in_form || (context.ns == .Html && tag == .Form) { b.form = .Some(0) }
+    if context.ns == .Html && tag == .Template { b.template_modes.push(.InTemplate) }
+    b.open_root([])
+    b.reset_mode()
+    b
+}
+
+/// The document, once every token was accepted.
+fn Builder.finish(move b: Builder) -> Document {
+    let document = std.mem.replace(mut b.document, new_document(.Document, false))
+    if b.context.is_some() {
+        // the nodes are in the `<html>` element that the rules need. The caller didn't ask for that one
+        let html = b.html
+        document.nodes[0].kind = .Fragment
+        detach_node(mut document, html)
+        move_children(mut document, html, 0)
+    }
+    document
+}
+
+/// Whether SVG or MathML is what the tokenizer reads now.
+fn Builder.in_foreign(b: Builder) -> bool {
+    !b.open.is_empty() && b.adjusted_current().ns != .Html
+}
+
+fn Builder.error(mut b: Builder, code: Code, t: Token) {
+    if b.report { b.errors.push(Error { code, at: t.at }) }
+}
+
+/// Reports a tag or text that isn't allowed where it is.
+fn Builder.unexpected(mut b: Builder, t: Token) {
+    b.error(match t.kind {
+        .StartTag => .UnexpectedStartTag
+        .EndTag => .UnexpectedEndTag
+        .Text | .Null => .UnexpectedText
+        .Doctype => .UnexpectedDoctype
+        _ => .UnclosedElement
+    }, t)
+}
+
+// The stack of open elements
+
+fn Builder.current(b: Builder) -> Open { b.open[b.open.len() - 1] }
+
+/// The current element, or the context of a fragment if only the root is open.
+fn Builder.adjusted_current(b: Builder) -> Open {
+    if b.open.len() == 1 && b.context is .Some(context) { return context }
+    b.current()
+}
+
+/// Whether it's the html element with that tag.
+fn Open.is(o: Open, tag: Tag) -> bool { o.tag == tag && o.ns == .Html }
+
+fn Builder.current_is(b: Builder, tag: Tag) -> bool { b.current().is(tag) }
+
+fn Builder.pop(mut b: Builder) { let _ = b.open.try_pop() }
+
+/// Whether a `<template>` is open.
+fn Builder.in_template(b: Builder) -> bool {
+    for o in b.open {
+        if o.is(.Template) { return true }
+    }
+    false
+}
+
+/// Where in the stack the node is.
+fn Builder.open_index(b: Builder, node: u32) -> Option<u64> {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        if b.open[i].node == node { return .Some(i) }
+    }
+    .None
+}
+
+fn Builder.remove_open(mut b: Builder, node: u32) {
+    if b.open_index(node) is .Some(i) { let _ = b.open.try_remove(i) }
+}
+
+/// Whether an element that `is_wanted` is open and nothing between hides it.
+fn Builder.has(b: Builder, scope: Scope, is_wanted: Open -> bool) -> bool {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        if is_wanted(b.open[i]) { return true }
+        if ends_scope(b.open[i], scope) { return false }
+    }
+    false
+}
+
+fn Builder.has_tag(b: Builder, scope: Scope, tag: Tag) -> bool {
+    b.has(scope) { o => o.is(tag) }
+}
+
+priv fn ends_scope(o: Open, scope: Scope) -> bool {
+    match o.ns {
+        .Html => match scope {
+            .Table => o.tag is .Html | .Table | .Template
+            _ => o.tag is .Applet | .Caption | .Html | .Table | .Td | .Th | .Marquee | .Object | .Select | .Template
+                || (scope == .ListItem && o.tag is .Ol | .Ul)
+                || (scope == .Button && o.tag == .Button)
+        }
+        _ => scope != .Table && is_special(o)
+    }
+}
+
+/// Whether it's in the "special" category.
+priv fn is_special(o: Open) -> bool {
+    match o.ns {
+        .Html => o.tag is .Address | .Applet | .Area | .Article | .Aside | .Base | .Basefont | .Bgsound | .Blockquote | .Body
+            | .Br | .Button | .Caption | .Center | .Col | .Colgroup | .Dd | .Details | .Dir | .Div | .Dl | .Dt | .Embed
+            | .Fieldset | .Figcaption | .Figure | .Footer | .Form | .Frame | .Frameset | .H1 | .H2 | .H3 | .H4 | .H5 | .H6
+            | .Head | .Header | .Hgroup | .Hr | .Html | .Iframe | .Img | .Input | .Keygen | .Li | .Link | .Listing | .Main
+            | .Marquee | .Menu | .Meta | .Nav | .Noembed | .Noframes | .Noscript | .Object | .Ol | .P | .Param
+            | .Plaintext | .Pre | .Script | .Search | .Section | .Select | .Source | .Style | .Summary | .Table | .Tbody
+            | .Td | .Template | .Textarea | .Tfoot | .Th | .Thead | .Title | .Tr | .Track | .Ul | .Wbr | .Xmp
+        .MathMl => o.tag is .Mi | .Mo | .Mn | .Ms | .Mtext | .AnnotationXml
+        .Svg => o.tag is .Foreignobject | .Desc | .Title
+    }
+}
+
+/// Whether text in this MathML element is parsed as html.
+priv fn takes_html_text(o: Open) -> bool {
+    o.ns == .MathMl && o.tag is .Mi | .Mo | .Mn | .Ms | .Mtext
+}
+
+/// Whether the element is what the standard calls an HTML integration point.
+priv fn takes_html(ns: Ns, tag: Tag, attrs: [Attr]) -> bool {
+    if ns == .Svg { return tag is .Foreignobject | .Desc | .Title }
+    if ns != .MathMl || tag != .AnnotationXml { return false }
+    for a in attrs {
+        if a.name == "encoding" {
+            return std.text.eq_ignore_ascii_case(a.value, "text/html")
+                || std.text.eq_ignore_ascii_case(a.value, "application/xhtml+xml")
+        }
+    }
+    false
+}
+
+priv fn is_heading(tag: Tag) -> bool { tag is .H1 | .H2 | .H3 | .H4 | .H5 | .H6 }
+
+/// Whether the end tag may be left out.
+priv fn is_implied(tag: Tag) -> bool {
+    tag is .Dd | .Dt | .Li | .Optgroup | .Option | .P | .Rb | .Rp | .Rt | .Rtc
+}
+
+/// Ends the elements whose end tag may be left out, but not an `except`.
+fn Builder.close_implied(mut b: Builder, except: Tag) {
+    while b.current().ns == .Html && is_implied(b.current().tag) && b.current().tag != except { b.pop() }
+}
+
+/// Ends elements up to and including the last that `is_last`.
+fn Builder.pop_through(mut b: Builder, is_last: Open -> bool) {
+    while !b.open.is_empty() {
+        let found = is_last(b.current())
+        b.pop()
+        if found { return }
+    }
+}
+
+fn Builder.pop_through_tag(mut b: Builder, tag: Tag) {
+    b.pop_through() { o => o.is(tag) }
+}
+
+/// Ends the last element with the tag. It's an error if others in it are still open, other than those whose
+/// end tag may be left out.
+fn Builder.close(mut b: Builder, t: Token, tag: Tag) {
+    b.close_implied(tag)
+    if !b.current_is(tag) { b.unexpected(t) }
+    b.pop_through_tag(tag)
+}
+
+fn Builder.close_p(mut b: Builder, t: Token) {
+    if b.has_tag(.Button, .P) { b.close(t, .P) }
+}
+
+/// Ends elements until the current one `is_context`, or is a `<template>` or the root.
+fn Builder.clear_to(mut b: Builder, is_context: Tag -> bool) {
+    while !(b.current().ns == .Html && (b.current().tag is .Template | .Html || is_context(b.current().tag))) { b.pop() }
+}
+
+/// Sets the mode that fits the open elements.
+fn Builder.reset_mode(mut b: Builder) {
+    b.mode = b.fitting_mode()
+}
+
+fn Builder.fitting_mode(b: Builder) -> Mode {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        let is_last = i == 0
+        let o = if is_last { b.context ?? b.open[0] } else { b.open[i] }
+        if o.ns != .Html { continue }
+        match o.tag {
+            .Td | .Th if !is_last => return .InCell
+            .Tr => return .InRow
+            .Tbody | .Thead | .Tfoot => return .InTableBody
+            .Caption => return .InCaption
+            .Colgroup => return .InColumnGroup
+            .Table => return .InTable
+            .Template => return b.template_modes[b.template_modes.len() - 1]
+            .Head if !is_last => return .InHead
+            .Body => return .InBody
+            .Frameset => return .InFrameset
+            .Html => return if b.head.is_none() { .BeforeHead } else { .AfterHead }
+            _ => {}
+        }
+    }
+    .InBody
+}
+
+fn Builder.set_template_mode(mut b: Builder, mode: Mode) {
+    let _ = b.template_modes.try_pop()
+    b.template_modes.push(mode)
+    b.mode = mode
+}
+
+// Inserting nodes
+
+/// Where a node goes that is inserted into `target`.
+fn Builder.place_in(b: Builder, target: Open) -> Place {
+    if b.foster_parenting && target.ns == .Html && target.tag is .Table | .Tbody | .Tfoot | .Thead | .Tr {
+        let i = b.open.len()
+        while i > 0 {
+            i -= 1
+            let o = b.open[i]
+            if o.is(.Template) { return b.end_of(o.node) }
+            if o.is(.Table) {
+                if b.document.parent(o.node) is .Some(parent) { return Place { parent, before: o.node } }
+                return b.end_of(b.open[i - 1].node)
+            }
+        }
+        return b.end_of(b.open[0].node)
+    }
+    b.end_of(target.node)
+}
+
+/// The end of an element, or of a template's contents.
+fn Builder.end_of(b: Builder, node: u32) -> Place {
+    Place { parent: b.document.contents(node) ?? node, before: NONE }
+}
+
+/// Inserts an element for a start tag and leaves it open. Takes the token's attributes.
+fn Builder.insert(mut b: Builder, mut t: Token, ns: Ns) -> u32 {
+    let place = b.place_in(b.current())
+    let node = b.new_element(t.name.clone(), t.tag, ns, std.mem.take(mut t.attrs))
+    insert_node(mut b.document, node, place.parent, place.before)
+    node
+}
+
+fn Builder.insert_html(mut b: Builder, mut t: Token) -> u32 { b.insert(mut t, .Html) }
+
+/// Inserts an element that has no end tag.
+fn Builder.insert_void(mut b: Builder, mut t: Token) {
+    let _ = b.insert_html(mut t)
+    b.pop()
+    b.acknowledged = true
+}
+
+/// Inserts an element that the source leaves out.
+fn Builder.insert_missing(mut b: Builder, name: str, tag: Tag) -> u32 {
+    let place = b.place_in(b.current())
+    let node = b.new_element(name.clone(), tag, .Html, [])
+    insert_node(mut b.document, node, place.parent, place.before)
+    node
+}
+
+/// Makes an element and opens it, but doesn't put it in the tree.
+fn Builder.new_element(mut b: Builder, move name: str, tag: Tag, ns: Ns, move attrs: Vec<Attr>) -> u32 {
+    let takes = ns != .Html && takes_html(ns, tag, attrs)
+    let node = b.document.add(.Element, name, "")
+    b.document.nodes[node.to_u64()].ns = ns
+    b.document.nodes[node.to_u64()].tag = tag
+    b.document.nodes[node.to_u64()].attrs = attrs
+    if tag == .Template && ns == .Html {
+        let contents = b.document.add(.Fragment, "", "")
+        b.document.nodes[contents.to_u64()].other = node
+        b.document.nodes[node.to_u64()].other = contents
+    }
+    b.open.push(Open { node, ns, tag, takes_html: takes })
+    node
+}
+
+/// Makes an element with the name and attributes of another. It isn't open or in the tree.
+fn Builder.copy_element(mut b: Builder, node: u32) -> Open {
+    let name = b.document.name(node).to_owned()
+    let tag = b.document.tag(node)
+    let attrs = b.document.nodes[node.to_u64()].attrs.clone()
+    let copy = b.new_element(name, tag, .Html, attrs)
+    b.pop()
+    Open { node: copy, ns: .Html, tag, takes_html: false }
+}
+
+fn Builder.insert_characters(mut b: Builder, text: str) {
+    let place = b.place_in(b.current())
+    insert_text(mut b.document, text, place.parent, place.before)
+}
+
+/// Inserts a comment or processing instruction at the end of `parent`, or in the current element.
+fn Builder.insert_aside(mut b: Builder, mut t: Token, parent: Option<u32>) -> Next {
+    let place = if parent is .Some(p) { Place { parent: p, before: NONE } } else { b.place_in(b.current()) }
+    let kind: NodeKind = if t.kind is .Comment { .Comment } else { .ProcessingInstruction }
+    let node = b.document.add(kind, t.name.clone(), std.mem.take(mut t.text))
+    insert_node(mut b.document, node, place.parent, place.before)
+    .Done
+}
+
+/// Makes the `<html>` element.
+fn Builder.open_root(mut b: Builder, move attrs: Vec<Attr>) {
+    let node = b.new_element("html", .Html, .Html, attrs)
+    b.html = node
+    insert_node(mut b.document, node, 0, NONE)
+}
+
+/// Adds the attributes of a second `<html>` or `<body>` that the first doesn't have.
+fn Builder.add_attrs(mut b: Builder, node: u32, t: Token) {
+    for a in t.attrs {
+        let is_new = true
+        for old in b.document.attrs(node) {
+            if old.name == a.name { is_new = false }
+        }
+        if is_new { b.document.nodes[node.to_u64()].attrs.push(a.clone()) }
+    }
+}
+
+/// Inserts an element whose content is only text.
+fn Builder.insert_raw(mut b: Builder, mut t: Token, state: State) -> Next {
+    let _ = b.insert_html(mut t)
+    b.next_state = .Some(state)
+    b.original_mode = b.mode
+    b.mode = .Text
+    .Done
+}
+
+// The list of active formatting elements
+
+fn Builder.push_marker(mut b: Builder) { b.formatting.push(Formatting { node: NONE, tag: .Other }) }
+
+fn Builder.clear_to_marker(mut b: Builder) {
+    while b.formatting.try_pop() is .Some(entry) {
+        if entry.node == NONE { return }
+    }
+}
+
+fn Builder.formatting_index(b: Builder, node: u32) -> Option<u64> {
+    let i = b.formatting.len()
+    while i > 0 {
+        i -= 1
+        if b.formatting[i].node == node { return .Some(i) }
+    }
+    .None
+}
+
+/// The last entry with the tag, after the last marker.
+fn Builder.last_formatting(b: Builder, tag: Tag) -> Option<u64> {
+    let i = b.formatting.len()
+    while i > 0 && b.formatting[i - 1].node != NONE {
+        i -= 1
+        if b.formatting[i].tag == tag { return .Some(i) }
+    }
+    .None
+}
+
+/// Inserts an element such as `<b>`, which misnested tags may have to be repeated for.
+fn Builder.insert_formatting(mut b: Builder, mut t: Token) {
+    let node = b.insert_html(mut t)
+    // of elements that are the same, only the last three are kept
+    let same: u64 = 0
+    let earliest: u64 = 0
+    let i = b.formatting.len()
+    while i > 0 && b.formatting[i - 1].node != NONE {
+        i -= 1
+        if b.formatting[i].tag == t.tag && same_attrs(b.document.attrs(b.formatting[i].node), b.document.attrs(node)) {
+            same += 1
+            earliest = i
+        }
+    }
+    if same >= 3 { let _ = b.formatting.try_remove(earliest) }
+    b.formatting.push(Formatting { node, tag: t.tag })
+}
+
+priv fn same_attrs(a: [Attr], b: [Attr]) -> bool {
+    if a.len() != b.len() { return false }
+    for x in a {
+        let found = false
+        for y in b {
+            if x == y { found = true }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+/// Opens the formatting elements again that were closed by something other than their end tag.
+fn Builder.reopen_formatting(mut b: Builder) {
+    let i = b.formatting.len()
+    while i > 0 && !b.is_marker_or_open(i - 1) { i -= 1 }
+    while i < b.formatting.len() {
+        let place = b.place_in(b.current())
+        let copy = b.copy_element(b.formatting[i].node)
+        insert_node(mut b.document, copy.node, place.parent, place.before)
+        b.open.push(copy)
+        b.formatting[i].node = copy.node
+        i += 1
+    }
+}
+
+fn Builder.is_marker_or_open(b: Builder, i: u64) -> bool {
+    let node = b.formatting[i].node
+    node == NONE || b.open_index(node).is_some()
+}
+
+/// The adoption agency algorithm, which sorts out `<b><p></b></p>`. The steps are those of the standard:
+/// https://html.spec.whatwg.org/multipage/parsing.html#adoption-agency-algorithm
+fn Builder.adopt(mut b: Builder, t: Token, subject: Tag) {
+    if b.current_is(subject) && b.formatting_index(b.current().node).is_none() { return b.pop() }
+    for _ in 0..8 {
+        let .Some(entry) = b.last_formatting(subject) else { return b.close_any(t, subject) }
+        let element = b.formatting[entry].node
+        let .Some(position) = b.open_index(element) else {
+            b.unexpected(t)
+            let _ = b.formatting.try_remove(entry)
+            return
+        }
+        if !b.has(.Default, { o => o.node == element }) { return b.unexpected(t) }
+        if b.current().node != element { b.unexpected(t) }
+
+        let furthest = position + 1
+        while furthest < b.open.len() && !is_special(b.open[furthest]) { furthest += 1 }
+        if furthest == b.open.len() {
+            b.open.truncate(position)
+            let _ = b.formatting.try_remove(entry)
+            return
+        }
+        let block = b.open[furthest].node
+        let ancestor = b.open[position - 1]
+        // where in the list the copy of `element` goes
+        let bookmark = entry
+
+        // Copy each element between the two, and put what is below it into the copy
+        let last = block
+        let i = furthest
+        let rounds: u64 = 0
+        loop {
+            rounds += 1
+            i -= 1
+            let node = b.open[i].node
+            if node == element { break }
+            let listed = b.formatting_index(node)
+            if rounds > 3 && listed is .Some(k) {
+                let _ = b.formatting.try_remove(k)
+                if k < bookmark { bookmark -= 1 }
+                listed = .None
+            }
+            let .Some(k) = listed else {
+                let _ = b.open.try_remove(i)
+                continue
+            }
+            let copy = b.copy_element(node)
+            b.formatting[k].node = copy.node
+            b.open[i] = copy
+            if last == block { bookmark = k + 1 }
+            detach_node(mut b.document, last)
+            insert_node(mut b.document, last, copy.node, NONE)
+            last = copy.node
+        }
+
+        detach_node(mut b.document, last)
+        let place = b.place_in(ancestor)
+        insert_node(mut b.document, last, place.parent, place.before)
+
+        let copy = b.copy_element(element)
+        move_children(mut b.document, block, copy.node)
+        insert_node(mut b.document, copy.node, block, NONE)
+        if b.formatting_index(element) is .Some(k) {
+            let _ = b.formatting.try_remove(k)
+            if k < bookmark { bookmark -= 1 }
+        }
+        insert_at(mut b.formatting, bookmark, Formatting { node: copy.node, tag: subject })
+        b.remove_open(element)
+        if b.open_index(block) is .Some(k) { insert_at(mut b.open, k + 1, copy) }
+    }
+}
+
+priv fn insert_at<T: std.Copy>(mut items: Vec<T>, i: u64, item: T) {
+    std.Vec.insert_copy(mut items, i, item.clone()) catch { NotFound => items.push(item.clone()) }
+}
+
+/// Ends an element that no rule is about.
+fn Builder.close_any(mut b: Builder, t: Token, tag: Tag) {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        let o = b.open[i]
+        if o.is(tag) && (tag != .Other || b.document.name(o.node) == t.name) {
+            b.close_implied(tag)
+            if b.current().node != o.node { b.unexpected(t) }
+            b.open.truncate(i)
+            return
+        }
+        if is_special(o) { return b.unexpected(t) }
+    }
+}

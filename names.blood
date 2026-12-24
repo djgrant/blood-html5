@@ -1,0 +1,369 @@
+// Written by tools/generate.py.
+
+namespace html5
+
+/// The name of an element that the tree construction rules treat specially, or `Other`.
+@derive(Copy, Eq, Show)
+pub enum Tag {
+    Other
+    A
+    Address
+    AnnotationXml
+    Applet
+    Area
+    Article
+    Aside
+    B
+    Base
+    Basefont
+    Bgsound
+    Big
+    Blockquote
+    Body
+    Br
+    Button
+    Caption
+    Center
+    Code
+    Col
+    Colgroup
+    Dd
+    Desc
+    Details
+    Dialog
+    Dir
+    Div
+    Dl
+    Dt
+    Em
+    Embed
+    Fieldset
+    Figcaption
+    Figure
+    Font
+    Footer
+    Foreignobject
+    Form
+    Frame
+    Frameset
+    H1
+    H2
+    H3
+    H4
+    H5
+    H6
+    Head
+    Header
+    Hgroup
+    Hr
+    Html
+    I
+    Iframe
+    Image
+    Img
+    Input
+    Keygen
+    Li
+    Link
+    Listing
+    Main
+    Malignmark
+    Marquee
+    Math
+    Menu
+    Meta
+    Mglyph
+    Mi
+    Mn
+    Mo
+    Ms
+    Mtext
+    Nav
+    Nobr
+    Noembed
+    Noframes
+    Noscript
+    Object
+    Ol
+    Optgroup
+    Option
+    P
+    Param
+    Plaintext
+    Pre
+    Rb
+    Rp
+    Rt
+    Rtc
+    Ruby
+    S
+    Script
+    Search
+    Section
+    Select
+    Small
+    Source
+    Span
+    Strike
+    Strong
+    Style
+    Sub
+    Summary
+    Sup
+    Svg
+    Table
+    Tbody
+    Td
+    Template
+    Textarea
+    Tfoot
+    Th
+    Thead
+    Title
+    Tr
+    Track
+    Tt
+    U
+    Ul
+    Var
+    Wbr
+    Xmp
+}
+
+/// The `Tag` of a lowercase name.
+priv fn tag_of(name: str) -> Tag {
+    match name {
+        "a" => .A
+        "address" => .Address
+        "annotation-xml" => .AnnotationXml
+        "applet" => .Applet
+        "area" => .Area
+        "article" => .Article
+        "aside" => .Aside
+        "b" => .B
+        "base" => .Base
+        "basefont" => .Basefont
+        "bgsound" => .Bgsound
+        "big" => .Big
+        "blockquote" => .Blockquote
+        "body" => .Body
+        "br" => .Br
+        "button" => .Button
+        "caption" => .Caption
+        "center" => .Center
+        "code" => .Code
+        "col" => .Col
+        "colgroup" => .Colgroup
+        "dd" => .Dd
+        "desc" => .Desc
+        "details" => .Details
+        "dialog" => .Dialog
+        "dir" => .Dir
+        "div" => .Div
+        "dl" => .Dl
+        "dt" => .Dt
+        "em" => .Em
+        "embed" => .Embed
+        "fieldset" => .Fieldset
+        "figcaption" => .Figcaption
+        "figure" => .Figure
+        "font" => .Font
+        "footer" => .Footer
+        "foreignobject" => .Foreignobject
+        "form" => .Form
+        "frame" => .Frame
+        "frameset" => .Frameset
+        "h1" => .H1
+        "h2" => .H2
+        "h3" => .H3
+        "h4" => .H4
+        "h5" => .H5
+        "h6" => .H6
+        "head" => .Head
+        "header" => .Header
+        "hgroup" => .Hgroup
+        "hr" => .Hr
+        "html" => .Html
+        "i" => .I
+        "iframe" => .Iframe
+        "image" => .Image
+        "img" => .Img
+        "input" => .Input
+        "keygen" => .Keygen
+        "li" => .Li
+        "link" => .Link
+        "listing" => .Listing
+        "main" => .Main
+        "malignmark" => .Malignmark
+        "marquee" => .Marquee
+        "math" => .Math
+        "menu" => .Menu
+        "meta" => .Meta
+        "mglyph" => .Mglyph
+        "mi" => .Mi
+        "mn" => .Mn
+        "mo" => .Mo
+        "ms" => .Ms
+        "mtext" => .Mtext
+        "nav" => .Nav
+        "nobr" => .Nobr
+        "noembed" => .Noembed
+        "noframes" => .Noframes
+        "noscript" => .Noscript
+        "object" => .Object
+        "ol" => .Ol
+        "optgroup" => .Optgroup
+        "option" => .Option
+        "p" => .P
+        "param" => .Param
+        "plaintext" => .Plaintext
+        "pre" => .Pre
+        "rb" => .Rb
+        "rp" => .Rp
+        "rt" => .Rt
+        "rtc" => .Rtc
+        "ruby" => .Ruby
+        "s" => .S
+        "script" => .Script
+        "search" => .Search
+        "section" => .Section
+        "select" => .Select
+        "small" => .Small
+        "source" => .Source
+        "span" => .Span
+        "strike" => .Strike
+        "strong" => .Strong
+        "style" => .Style
+        "sub" => .Sub
+        "summary" => .Summary
+        "sup" => .Sup
+        "svg" => .Svg
+        "table" => .Table
+        "tbody" => .Tbody
+        "td" => .Td
+        "template" => .Template
+        "textarea" => .Textarea
+        "tfoot" => .Tfoot
+        "th" => .Th
+        "thead" => .Thead
+        "title" => .Title
+        "tr" => .Tr
+        "track" => .Track
+        "tt" => .Tt
+        "u" => .U
+        "ul" => .Ul
+        "var" => .Var
+        "wbr" => .Wbr
+        "xmp" => .Xmp
+        _ => .Other
+    }
+}
+
+/// SVG's spelling of a lowercase name, for the elements that aren't all lowercase.
+priv fn svg_element(name: str) -> Option<str> {
+    match name {
+        "altglyph" => .Some("altGlyph")
+        "altglyphdef" => .Some("altGlyphDef")
+        "altglyphitem" => .Some("altGlyphItem")
+        "animatecolor" => .Some("animateColor")
+        "animatemotion" => .Some("animateMotion")
+        "animatetransform" => .Some("animateTransform")
+        "clippath" => .Some("clipPath")
+        "feblend" => .Some("feBlend")
+        "fecolormatrix" => .Some("feColorMatrix")
+        "fecomponenttransfer" => .Some("feComponentTransfer")
+        "fecomposite" => .Some("feComposite")
+        "feconvolvematrix" => .Some("feConvolveMatrix")
+        "fediffuselighting" => .Some("feDiffuseLighting")
+        "fedisplacementmap" => .Some("feDisplacementMap")
+        "fedistantlight" => .Some("feDistantLight")
+        "fedropshadow" => .Some("feDropShadow")
+        "feflood" => .Some("feFlood")
+        "fefunca" => .Some("feFuncA")
+        "fefuncb" => .Some("feFuncB")
+        "fefuncg" => .Some("feFuncG")
+        "fefuncr" => .Some("feFuncR")
+        "fegaussianblur" => .Some("feGaussianBlur")
+        "feimage" => .Some("feImage")
+        "femerge" => .Some("feMerge")
+        "femergenode" => .Some("feMergeNode")
+        "femorphology" => .Some("feMorphology")
+        "feoffset" => .Some("feOffset")
+        "fepointlight" => .Some("fePointLight")
+        "fespecularlighting" => .Some("feSpecularLighting")
+        "fespotlight" => .Some("feSpotLight")
+        "fetile" => .Some("feTile")
+        "feturbulence" => .Some("feTurbulence")
+        "foreignobject" => .Some("foreignObject")
+        "glyphref" => .Some("glyphRef")
+        "lineargradient" => .Some("linearGradient")
+        "radialgradient" => .Some("radialGradient")
+        "textpath" => .Some("textPath")
+        _ => .None
+    }
+}
+
+/// SVG's spelling of a lowercase name, for the attributes that aren't all lowercase.
+priv fn svg_attribute(name: str) -> Option<str> {
+    match name {
+        "attributename" => .Some("attributeName")
+        "attributetype" => .Some("attributeType")
+        "basefrequency" => .Some("baseFrequency")
+        "baseprofile" => .Some("baseProfile")
+        "calcmode" => .Some("calcMode")
+        "clippathunits" => .Some("clipPathUnits")
+        "diffuseconstant" => .Some("diffuseConstant")
+        "edgemode" => .Some("edgeMode")
+        "filterunits" => .Some("filterUnits")
+        "glyphref" => .Some("glyphRef")
+        "gradienttransform" => .Some("gradientTransform")
+        "gradientunits" => .Some("gradientUnits")
+        "kernelmatrix" => .Some("kernelMatrix")
+        "kernelunitlength" => .Some("kernelUnitLength")
+        "keypoints" => .Some("keyPoints")
+        "keysplines" => .Some("keySplines")
+        "keytimes" => .Some("keyTimes")
+        "lengthadjust" => .Some("lengthAdjust")
+        "limitingconeangle" => .Some("limitingConeAngle")
+        "markerheight" => .Some("markerHeight")
+        "markerunits" => .Some("markerUnits")
+        "markerwidth" => .Some("markerWidth")
+        "maskcontentunits" => .Some("maskContentUnits")
+        "maskunits" => .Some("maskUnits")
+        "numoctaves" => .Some("numOctaves")
+        "pathlength" => .Some("pathLength")
+        "patterncontentunits" => .Some("patternContentUnits")
+        "patterntransform" => .Some("patternTransform")
+        "patternunits" => .Some("patternUnits")
+        "pointsatx" => .Some("pointsAtX")
+        "pointsaty" => .Some("pointsAtY")
+        "pointsatz" => .Some("pointsAtZ")
+        "preservealpha" => .Some("preserveAlpha")
+        "preserveaspectratio" => .Some("preserveAspectRatio")
+        "primitiveunits" => .Some("primitiveUnits")
+        "refx" => .Some("refX")
+        "refy" => .Some("refY")
+        "repeatcount" => .Some("repeatCount")
+        "repeatdur" => .Some("repeatDur")
+        "requiredextensions" => .Some("requiredExtensions")
+        "requiredfeatures" => .Some("requiredFeatures")
+        "specularconstant" => .Some("specularConstant")
+        "specularexponent" => .Some("specularExponent")
+        "spreadmethod" => .Some("spreadMethod")
+        "startoffset" => .Some("startOffset")
+        "stddeviation" => .Some("stdDeviation")
+        "stitchtiles" => .Some("stitchTiles")
+        "surfacescale" => .Some("surfaceScale")
+        "systemlanguage" => .Some("systemLanguage")
+        "tablevalues" => .Some("tableValues")
+        "targetx" => .Some("targetX")
+        "targety" => .Some("targetY")
+        "textlength" => .Some("textLength")
+        "viewbox" => .Some("viewBox")
+        "viewtarget" => .Some("viewTarget")
+        "xchannelselector" => .Some("xChannelSelector")
+        "ychannelselector" => .Some("yChannelSelector")
+        "zoomandpan" => .Some("zoomAndPan")
+        _ => .None
+    }
+}

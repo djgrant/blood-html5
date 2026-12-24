@@ -1,0 +1,137 @@
+/// Writes html: https://html.spec.whatwg.org/multipage/parsing.html#serialising-html-fragments
+namespace html5
+
+/// The html of a node and all that is in it.
+pub fn Document.outer_html(d: Document, node: u32) -> str {
+    let out = ""
+    write_tree(d, node, true, mut out)
+    out
+}
+
+/// The html of what is in a node, as `innerHTML` has it.
+pub fn Document.inner_html(d: Document, node: u32) -> str {
+    let out = ""
+    write_tree(d, node, false, mut out)
+    out
+}
+
+/// Goes through the tree without calling itself, as a tree can be deeper than the stack.
+priv fn write_tree(d: Document, top: u32, with_top: bool, mut out: str) {
+    if with_top { write_start(d, top, mut out) }
+    let node = top
+    let child = first_inside(d, top)
+    loop {
+        if child != NONE {
+            write_start(d, child, mut out)
+            node = child
+            child = first_inside(d, node)
+            continue
+        }
+        if node != top || with_top { write_end(d, node, mut out) }
+        if node == top { break }
+        child = d.nodes[node.to_u64()].next
+        node = outside(d, node)
+    }
+}
+
+/// The first child, or the first of a template's contents.
+priv fn first_inside(d: Document, node: u32) -> u32 {
+    if is_void(d, node) { return NONE }
+    if d.contents(node) is .Some(contents) { return d.nodes[contents.to_u64()].first }
+    d.nodes[node.to_u64()].first
+}
+
+/// The parent, or the template that the node is in the contents of.
+priv fn outside(d: Document, node: u32) -> u32 {
+    let parent = d.nodes[node.to_u64()].parent
+    if d.host(parent) is .Some(template) { template } else { parent }
+}
+
+/// Whether the element has no end tag.
+priv fn is_void(d: Document, node: u32) -> bool {
+    if !d.is_element(node) || d.ns(node) != .Html { return false }
+    d.tag(node) is .Area | .Base | .Basefont | .Bgsound | .Br | .Col | .Embed | .Frame | .Hr | .Img | .Input | .Keygen
+        | .Link | .Meta | .Param | .Source | .Track | .Wbr
+}
+
+/// Whether the text of the element is written as it is.
+priv fn is_raw(d: Document, node: u32) -> bool {
+    if node == NONE || !d.is_element(node) || d.ns(node) != .Html { return false }
+    match d.tag(node) {
+        .Style | .Script | .Xmp | .Iframe | .Noembed | .Noframes | .Plaintext => true
+        .Noscript => d.scripting
+        _ => false
+    }
+}
+
+priv fn write_start(d: Document, node: u32, mut out: str) {
+    match d.kind(node) {
+        .Element => {
+            out.push("<")
+            out.push(d.name(node))
+            for a in d.attrs(node) {
+                out.push(" ")
+                push_attr_name(a, mut out)
+                out.push("=\"")
+                push_escaped(a.value, true, mut out)
+                out.push("\"")
+            }
+            out.push(">")
+        }
+        .Text => {
+            if is_raw(d, d.nodes[node.to_u64()].parent) {
+                out.push(d.text(node))
+            } else {
+                push_escaped(d.text(node), false, mut out)
+            }
+        }
+        .Comment => out.push("<!--${d.text(node)}-->")
+        .ProcessingInstruction => out.push("<?${d.name(node)} ${d.text(node)}?>")
+        .Doctype => out.push("<!DOCTYPE ${d.name(node)}>")
+        .Document | .Fragment => {}
+    }
+}
+
+priv fn write_end(d: Document, node: u32, mut out: str) {
+    if d.is_element(node) && !is_void(d, node) {
+        out.push("</")
+        out.push(d.name(node))
+        out.push(">")
+    }
+}
+
+/// Writes the name with its namespace's prefix.
+priv fn push_attr_name(a: Attr, mut out: str) {
+    match a.ns {
+        .None => {}
+        .Xlink => out.push("xlink:")
+        .Xml => out.push("xml:")
+        .Xmlns => { if a.name != "xmlns" { out.push("xmlns:") } }
+    }
+    out.push(a.name)
+}
+
+priv fn push_escaped(text: view str, in_attr: bool, mut out: str) {
+    let bytes: [u8] = text
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let escaped = match bytes[i] {
+            '&' => "&amp;"
+            '<' => "&lt;"
+            '>' => "&gt;"
+            '"' if in_attr => "&quot;"
+            0xC2 if i + 1 < bytes.len() && bytes[i + 1] == 0xA0 => "&nbsp;"
+            _ => ""
+        }
+        if escaped.is_empty() {
+            i += 1
+            continue
+        }
+        out.push(text[from..i])
+        out.push(escaped)
+        i += if bytes[i] == 0xC2 { 2 } else { 1 }
+        from = i
+    }
+    out.push(text[from..])
+}

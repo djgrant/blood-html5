@@ -1,0 +1,164 @@
+namespace html5
+
+/// Where the source breaks the rules of HTML. Every text can be parsed, so errors are only advice.
+@derive(Copy, Eq, Show)
+pub struct Error {
+    pub code: Code
+    /// The byte of the source where the parser saw the error.
+    pub at: u64
+}
+
+/// What is wrong. The first group has the standard's names:
+/// https://html.spec.whatwg.org/multipage/parsing.html#parse-errors
+@derive(Copy, Eq, Show)
+pub enum Code {
+    AbruptClosingOfEmptyComment
+    AbruptDoctypePublicIdentifier
+    AbruptDoctypeSystemIdentifier
+    AbsenceOfDigitsInNumericCharacterReference
+    CdataInHtmlContent
+    CharacterReferenceOutsideUnicodeRange
+    ControlCharacterInInputStream
+    ControlCharacterReference
+    DisallowedProcessingInstructionTarget
+    DuplicateAttribute
+    EndTagWithAttributes
+    EndTagWithTrailingSolidus
+    EofBeforeTagName
+    EofInCdata
+    EofInComment
+    EofInDoctype
+    EofInProcessingInstruction
+    EofInScriptHtmlCommentLikeText
+    EofInTag
+    IncorrectlyClosedComment
+    IncorrectlyOpenedComment
+    InvalidCharacterSequenceAfterDoctypeName
+    InvalidFirstCharacterOfProcessingInstructionTarget
+    InvalidFirstCharacterOfTagName
+    InvalidProcessingInstructionTarget
+    MissingAttributeValue
+    MissingDoctypeName
+    MissingDoctypePublicIdentifier
+    MissingDoctypeSystemIdentifier
+    MissingEndTagName
+    MissingQuoteBeforeDoctypePublicIdentifier
+    MissingQuoteBeforeDoctypeSystemIdentifier
+    MissingSemicolonAfterCharacterReference
+    MissingWhitespaceAfterDoctypePublicKeyword
+    MissingWhitespaceAfterDoctypeSystemKeyword
+    MissingWhitespaceBeforeDoctypeName
+    MissingWhitespaceBetweenAttributes
+    MissingWhitespaceBetweenDoctypePublicAndSystemIdentifiers
+    NestedComment
+    NonVoidHtmlElementStartTagWithTrailingSolidus
+    NoncharacterCharacterReference
+    NoncharacterInInputStream
+    NullCharacterReference
+    SurrogateCharacterReference
+    UnexpectedCharacterAfterDoctypeSystemIdentifier
+    UnexpectedCharacterInAttributeName
+    UnexpectedCharacterInUnquotedAttributeValue
+    UnexpectedEqualsSignBeforeAttributeName
+    UnexpectedNullCharacter
+    UnexpectedQuestionMarkInsteadOfTagName
+    UnexpectedSolidusInTag
+    UnknownNamedCharacterReference
+    // The standard has no names for these.
+    /// The document doesn't start with a doctype.
+    MissingDoctype
+    /// The doctype isn't `<!DOCTYPE html>`.
+    ObsoleteDoctype
+    /// There is a doctype after the start of the document.
+    UnexpectedDoctype
+    /// A start tag isn't allowed where it is.
+    UnexpectedStartTag
+    /// An end tag closes nothing, or closes other elements too.
+    UnexpectedEndTag
+    /// There is text where none is allowed, such as between the rows of a table.
+    UnexpectedText
+    /// The document ends before an element that needs an end tag is closed.
+    UnclosedElement
+}
+
+/// The code as the standard writes it, such as `duplicate-attribute`.
+pub fn Code.name(code: Code) -> str {
+    match code {
+        .AbruptClosingOfEmptyComment => "abrupt-closing-of-empty-comment"
+        .AbruptDoctypePublicIdentifier => "abrupt-doctype-public-identifier"
+        .AbruptDoctypeSystemIdentifier => "abrupt-doctype-system-identifier"
+        .AbsenceOfDigitsInNumericCharacterReference => "absence-of-digits-in-numeric-character-reference"
+        .CdataInHtmlContent => "cdata-in-html-content"
+        .CharacterReferenceOutsideUnicodeRange => "character-reference-outside-unicode-range"
+        .ControlCharacterInInputStream => "control-character-in-input-stream"
+        .ControlCharacterReference => "control-character-reference"
+        .DisallowedProcessingInstructionTarget => "disallowed-processing-instruction-target"
+        .DuplicateAttribute => "duplicate-attribute"
+        .EndTagWithAttributes => "end-tag-with-attributes"
+        .EndTagWithTrailingSolidus => "end-tag-with-trailing-solidus"
+        .EofBeforeTagName => "eof-before-tag-name"
+        .EofInCdata => "eof-in-cdata"
+        .EofInComment => "eof-in-comment"
+        .EofInDoctype => "eof-in-doctype"
+        .EofInProcessingInstruction => "eof-in-processing-instruction"
+        .EofInScriptHtmlCommentLikeText => "eof-in-script-html-comment-like-text"
+        .EofInTag => "eof-in-tag"
+        .IncorrectlyClosedComment => "incorrectly-closed-comment"
+        .IncorrectlyOpenedComment => "incorrectly-opened-comment"
+        .InvalidCharacterSequenceAfterDoctypeName => "invalid-character-sequence-after-doctype-name"
+        .InvalidFirstCharacterOfProcessingInstructionTarget => "invalid-first-character-of-processing-instruction-target"
+        .InvalidFirstCharacterOfTagName => "invalid-first-character-of-tag-name"
+        .InvalidProcessingInstructionTarget => "invalid-processing-instruction-target"
+        .MissingAttributeValue => "missing-attribute-value"
+        .MissingDoctypeName => "missing-doctype-name"
+        .MissingDoctypePublicIdentifier => "missing-doctype-public-identifier"
+        .MissingDoctypeSystemIdentifier => "missing-doctype-system-identifier"
+        .MissingEndTagName => "missing-end-tag-name"
+        .MissingQuoteBeforeDoctypePublicIdentifier => "missing-quote-before-doctype-public-identifier"
+        .MissingQuoteBeforeDoctypeSystemIdentifier => "missing-quote-before-doctype-system-identifier"
+        .MissingSemicolonAfterCharacterReference => "missing-semicolon-after-character-reference"
+        .MissingWhitespaceAfterDoctypePublicKeyword => "missing-whitespace-after-doctype-public-keyword"
+        .MissingWhitespaceAfterDoctypeSystemKeyword => "missing-whitespace-after-doctype-system-keyword"
+        .MissingWhitespaceBeforeDoctypeName => "missing-whitespace-before-doctype-name"
+        .MissingWhitespaceBetweenAttributes => "missing-whitespace-between-attributes"
+        .MissingWhitespaceBetweenDoctypePublicAndSystemIdentifiers => "missing-whitespace-between-doctype-public-and-system-identifiers"
+        .NestedComment => "nested-comment"
+        .NonVoidHtmlElementStartTagWithTrailingSolidus => "non-void-html-element-start-tag-with-trailing-solidus"
+        .NoncharacterCharacterReference => "noncharacter-character-reference"
+        .NoncharacterInInputStream => "noncharacter-in-input-stream"
+        .NullCharacterReference => "null-character-reference"
+        .SurrogateCharacterReference => "surrogate-character-reference"
+        .UnexpectedCharacterAfterDoctypeSystemIdentifier => "unexpected-character-after-doctype-system-identifier"
+        .UnexpectedCharacterInAttributeName => "unexpected-character-in-attribute-name"
+        .UnexpectedCharacterInUnquotedAttributeValue => "unexpected-character-in-unquoted-attribute-value"
+        .UnexpectedEqualsSignBeforeAttributeName => "unexpected-equals-sign-before-attribute-name"
+        .UnexpectedNullCharacter => "unexpected-null-character"
+        .UnexpectedQuestionMarkInsteadOfTagName => "unexpected-question-mark-instead-of-tag-name"
+        .UnexpectedSolidusInTag => "unexpected-solidus-in-tag"
+        .UnknownNamedCharacterReference => "unknown-named-character-reference"
+        .MissingDoctype => "missing-doctype"
+        .ObsoleteDoctype => "obsolete-doctype"
+        .UnexpectedDoctype => "unexpected-doctype"
+        .UnexpectedStartTag => "unexpected-start-tag"
+        .UnexpectedEndTag => "unexpected-end-tag"
+        .UnexpectedText => "unexpected-text"
+        .UnclosedElement => "unclosed-element"
+    }
+}
+
+/// The errors of both stages, in the order of the source.
+priv fn merge_errors(a: Vec<Error>, b: Vec<Error>) -> Vec<Error> {
+    let out: Vec<Error> = Vec.with_capacity(a.len() + b.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() || j < b.len() {
+        if j == b.len() || (i < a.len() && a[i].at <= b[j].at) {
+            out.push(a[i])
+            i += 1
+        } else {
+            out.push(b[j])
+            j += 1
+        }
+    }
+    out
+}

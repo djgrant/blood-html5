@@ -1,0 +1,372 @@
+namespace html5
+
+// The tree construction tests of
+// https://github.com/web-platform-tests/wpt/tree/master/html/syntax/parsing, which are in tests/data/tree.
+// Their README.md has the format.
+
+priv struct TreeTest {
+    source: str
+    errors: u64
+    /// The element that the source is the content of, such as `svg path`.
+    context: str
+    /// Whether scripts run, if that matters.
+    scripting: Option<bool>
+    tree: str
+}
+
+priv fn read_tree_tests(file: str) -> Vec<TreeTest> {
+    let tests: Vec<TreeTest> = []
+    let section = ""
+    let lines: Vec<str> = []
+    let now = TreeTest { source: "", errors: 0, context: "", scripting: .None, tree: "" }
+    let text = file
+    // the last test has nothing after it that ends it
+    for line in "$text\n#data".split("\n") {
+        let starts_section = line is "#data" | "#description" | "#errors" | "#new-errors" | "#document-fragment" | "#document" | "#script-on" | "#script-off"
+        if !starts_section {
+            lines.push(line.clone())
+            continue
+        }
+        match section {
+            "#data" => { now.source = std.text.join(lines, "\n") }
+            "#errors" | "#new-errors" => {
+                for l in lines { if !l.is_empty() { now.errors += 1 } }
+            }
+            "#document-fragment" => { now.context = lines[0].clone() }
+            "#document" => {
+                while !lines.is_empty() && lines[lines.len() - 1].is_empty() { let _ = lines.try_pop() }
+                now.tree = std.text.join(lines, "\n")
+                tests.push(now.clone())
+                now = TreeTest { source: "", errors: 0, context: "", scripting: .None, tree: "" }
+            }
+            _ => {}
+        }
+        if line == "#script-on" { now.scripting = .Some(true) }
+        if line == "#script-off" { now.scripting = .Some(false) }
+        section = line.clone()
+        lines.clear()
+    }
+    tests
+}
+
+priv fn ns_prefix(ns: Ns) -> str {
+    match ns {
+        .Html => ""
+        .Svg => "svg "
+        .MathMl => "math "
+    }
+}
+
+priv fn push_node(d: Document, node: u32, depth: u64, mut lines: Vec<str>) {
+    let indent = "| "
+    for _ in 0..depth { indent.push("  ") }
+    match d.kind(node) {
+        .Element => {
+            lines.push("$indent<${ns_prefix(d.ns(node))}${d.name(node)}>")
+            let attrs: Vec<str> = []
+            for a in d.attrs(node) {
+                let prefix = match a.ns {
+                    .None => ""
+                    .Xlink => "xlink "
+                    .Xml => "xml "
+                    .Xmlns => "xmlns "
+                }
+                attrs.push("$indent  $prefix${a.name}=\"${a.value}\"")
+            }
+            attrs.sort()
+            for a in attrs { lines.push(a.clone()) }
+            if d.contents(node) is .Some(contents) {
+                lines.push("$indent  content")
+                push_children(d, contents, depth + 2, mut lines)
+            }
+            push_children(d, node, depth + 1, mut lines)
+        }
+        .Text => lines.push("$indent\"${d.text(node)}\"")
+        .Comment => lines.push("$indent<!-- ${d.text(node)} -->")
+        .ProcessingInstruction => lines.push("$indent<?${d.name(node)} ${d.text(node)}?>")
+        .Doctype => {
+            let ids = if d.public_id.is_empty() && d.system_id.is_empty() { "" } else { " \"${d.public_id}\" \"${d.system_id}\"" }
+            lines.push("$indent<!DOCTYPE ${d.name(node)}$ids>")
+        }
+        .Document | .Fragment => {}
+    }
+}
+
+priv fn push_children(d: Document, node: u32, depth: u64, mut lines: Vec<str>) {
+    let child = d.first_child(node)
+    while child is .Some(c) {
+        push_node(d, c, depth, mut lines)
+        child = d.next(c)
+    }
+}
+
+/// The tree as the tests write it.
+priv fn show_tree(d: Document) -> str {
+    let lines: Vec<str> = []
+    push_children(d, d.root(), 0, mut lines)
+    std.text.join(lines, "\n")
+}
+
+priv fn context_named(name: str) -> Context {
+    if name.starts_with("svg ") { return Context { name: name[4..].clone(), ns: .Svg } }
+    if name.starts_with("math ") { return Context { name: name[5..].clone(), ns: .MathMl } }
+    Context { name: name.clone() }
+}
+
+/// Runs the tests of a file. The answer is how many ran.
+priv fn run_tree_tests(file: str) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let failures = ""
+    let ran: u64 = 0
+    for item in read_tree_tests(std.sys.Fs.read_text("tests/data/tree/$file")?) {
+        // filling in `<selectedcontent>` is up to the browser
+        if item.source.contains("<selectedcontent>") { continue }
+        for scripting in [true, false] {
+            if item.scripting is .Some(only) && only != scripting { continue }
+            let options = Options { scripting, errors: true }
+            let d = if item.context.is_empty() {
+                parse_with(item.source, options)
+            } else {
+                parse_fragment(item.source, context_named(item.context), options)
+            }
+            compare("$file, scripting $scripting\n${item.source}", show_tree(d), item.tree, mut failures)
+            ran += 1
+        }
+    }
+    if !failures.is_empty() {
+        std.sys.Stdio.eprintln(failures)
+        std.test.fail_msg("$file: ${failures.split("\n  got:").len() - 1} differences")
+    }
+    ran
+}
+
+test "tree: adoption01.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("adoption01.dat")? > 0 }
+}
+
+test "tree: adoption02.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("adoption02.dat")? > 0 }
+}
+
+test "tree: blocks.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("blocks.dat")? > 0 }
+}
+
+test "tree: comments01.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("comments01.dat")? > 0 }
+}
+
+test "tree: doctype01.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("doctype01.dat")? > 0 }
+}
+
+test "tree: domjs-unsafe.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("domjs-unsafe.dat")? > 0 }
+}
+
+test "tree: entities01.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("entities01.dat")? > 0 }
+}
+
+test "tree: entities02.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("entities02.dat")? > 0 }
+}
+
+test "tree: foreign-fragment.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("foreign-fragment.dat")? > 0 }
+}
+
+test "tree: html5test-com.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("html5test-com.dat")? > 0 }
+}
+
+test "tree: inbody01.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("inbody01.dat")? > 0 }
+}
+
+test "tree: isindex.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("isindex.dat")? > 0 }
+}
+
+test "tree: main-element.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("main-element.dat")? > 0 }
+}
+
+test "tree: math.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("math.dat")? > 0 }
+}
+
+test "tree: menuitem-element.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("menuitem-element.dat")? > 0 }
+}
+
+test "tree: namespace-sensitivity.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("namespace-sensitivity.dat")? > 0 }
+}
+
+test "tree: noscript01.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("noscript01.dat")? > 0 }
+}
+
+test "tree: pending-spec-changes-plain-text-unsafe.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("pending-spec-changes-plain-text-unsafe.dat")? > 0 }
+}
+
+test "tree: pending-spec-changes.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("pending-spec-changes.dat")? > 0 }
+}
+
+test "tree: plain-text-unsafe.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("plain-text-unsafe.dat")? > 0 }
+}
+
+test "tree: processing-instructions.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("processing-instructions.dat")? > 0 }
+}
+
+test "tree: quirks01.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("quirks01.dat")? > 0 }
+}
+
+test "tree: ruby.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("ruby.dat")? > 0 }
+}
+
+test "tree: scriptdata01.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("scriptdata01.dat")? > 0 }
+}
+
+test "tree: search-element.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("search-element.dat")? > 0 }
+}
+
+test "tree: svg.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("svg.dat")? > 0 }
+}
+
+test "tree: tables01.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("tables01.dat")? > 0 }
+}
+
+test "tree: template.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("template.dat")? > 0 }
+}
+
+test "tree: tests1.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("tests1.dat")? > 0 }
+}
+
+test "tree: tests10.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("tests10.dat")? > 0 }
+}
+
+test "tree: tests11.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("tests11.dat")? > 0 }
+}
+
+test "tree: tests12.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("tests12.dat")? > 0 }
+}
+
+test "tree: tests14.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("tests14.dat")? > 0 }
+}
+
+test "tree: tests15.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("tests15.dat")? > 0 }
+}
+
+test "tree: tests16.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("tests16.dat")? > 0 }
+}
+
+test "tree: tests17.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("tests17.dat")? > 0 }
+}
+
+test "tree: tests18.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("tests18.dat")? > 0 }
+}
+
+test "tree: tests19.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("tests19.dat")? > 0 }
+}
+
+test "tree: tests2.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("tests2.dat")? > 0 }
+}
+
+test "tree: tests20.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("tests20.dat")? > 0 }
+}
+
+test "tree: tests21.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("tests21.dat")? > 0 }
+}
+
+test "tree: tests22.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("tests22.dat")? > 0 }
+}
+
+test "tree: tests23.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("tests23.dat")? > 0 }
+}
+
+test "tree: tests24.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("tests24.dat")? > 0 }
+}
+
+test "tree: tests25.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("tests25.dat")? > 0 }
+}
+
+test "tree: tests26.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("tests26.dat")? > 0 }
+}
+
+test "tree: tests3.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("tests3.dat")? > 0 }
+}
+
+test "tree: tests4.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("tests4.dat")? > 0 }
+}
+
+test "tree: tests5.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("tests5.dat")? > 0 }
+}
+
+test "tree: tests6.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("tests6.dat")? > 0 }
+}
+
+test "tree: tests7.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("tests7.dat")? > 0 }
+}
+
+test "tree: tests8.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("tests8.dat")? > 0 }
+}
+
+test "tree: tests9.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("tests9.dat")? > 0 }
+}
+
+test "tree: tests_innerHTML_1.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("tests_innerHTML_1.dat")? > 0 }
+}
+
+test "tree: tricky01.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("tricky01.dat")? > 0 }
+}
+
+test "tree: void-in-phrasing.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("void-in-phrasing.dat")? > 0 }
+}
+
+test "tree: webkit01.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("webkit01.dat")? > 0 }
+}
+
+test "tree: webkit02.dat" {
+    provide { std.sys.Host } { assert run_tree_tests("webkit02.dat")? > 0 }
+}

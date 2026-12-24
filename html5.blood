@@ -1,0 +1,78 @@
+/// Parses HTML as browsers do, following the HTML Standard.
+namespace html5
+
+/// How to parse.
+pub struct Options {
+    /// Whether scripts would run. If they do, `<noscript>` contains text and not elements.
+    pub scripting: bool = true
+    /// Whether `<?name data>` is a processing instruction. If not it's a comment, as it was before 2026.
+    pub processing_instructions: bool = true
+    /// Whether to fill in `Document.errors`.
+    pub errors: bool = false
+    /// Whether the text is the `srcdoc` of an iframe, which needs no doctype.
+    pub iframe_srcdoc: bool = false
+}
+
+/// The element that a fragment is parsed inside of, as if it was assigned to that element's `innerHTML`.
+pub struct Context {
+    /// The element's name, in lowercase unless it's an SVG element such as `foreignObject`.
+    pub name: str = "body"
+    pub ns: Ns = .Html
+    pub attrs: Vec<Attr> = []
+    /// Whether the element is a form or is inside of one. Forms can't be nested.
+    pub in_form: bool = false
+    /// The mode of the document that the element is in.
+    pub quirks: Quirks = .No
+}
+
+/// Parses a whole document.
+pub fn parse(source: str) -> Document {
+    parse_with(source, Options {})
+}
+
+/// Parses a whole document.
+pub fn parse_with(source: str, options: Options) -> Document {
+    let builder = Builder.new(options)
+    let start: u64 = if source.starts_with("\u{feff}") { 3 } else { 0 }
+    run(source, start, options, .Data, mut builder)
+    builder.finish()
+}
+
+/// Parses the content of an element. The nodes are the children of the root, which is a `.Fragment`.
+pub fn parse_fragment(source: str, context: Context, options: Options) -> Document {
+    let builder = Builder.for_fragment(context, options)
+    run(source, 0, options, content_state(context, options.scripting), mut builder)
+    builder.finish()
+}
+
+/// Parses the source from the byte `start` on.
+priv fn run(source: str, start: u64, options: Options, state: State, mut builder: Builder) {
+    let tokenizer = Tokenizer.new(source, options)
+    tokenizer.state = state
+    tokenizer.at = start
+    let token = Token.new()
+    loop {
+        tokenizer.in_foreign = builder.in_foreign()
+        tokenizer.next(mut token)
+        builder.accept(mut token)
+        if builder.next_state is .Some(next) {
+            tokenizer.state = next
+            builder.next_state = .None
+        }
+        if token.kind is .Eof { break }
+    }
+    builder.document.errors = merge_errors(tokenizer.errors, builder.errors)
+}
+
+/// How the tokenizer reads the content of an element.
+priv fn content_state(context: Context, scripting: bool) -> State {
+    if context.ns != .Html { return .Data }
+    match tag_of(context.name) {
+        .Title | .Textarea => .Rcdata
+        .Style | .Xmp | .Iframe | .Noembed | .Noframes => .Rawtext
+        .Script => .ScriptData
+        .Noscript => if scripting { .Rawtext } else { .Data }
+        .Plaintext => .Plaintext
+        _ => .Data
+    }
+}
