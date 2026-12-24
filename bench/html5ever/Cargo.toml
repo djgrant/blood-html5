@@ -1,0 +1,12 @@
+[package]
+name = "bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+html5ever = "=0.40.1"
+
+[profile.release]
+lto = true
+codegen-units = 1

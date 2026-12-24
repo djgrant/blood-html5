@@ -1,0 +1,12 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "html5"
+      url: "https://github.com/djgrant/blood-html5.git"
+      version: "0.1.2"
+      ref: "refs/tags/v0.1.2"
+      commit: "3c2856f14535be271759e26b6db7d43e48d24c04"
+      hash: "blake3:4838afa840e7d4d8ebdef3f0eb5e671b781d90a1398be946b47780f4742c4720"
+    }
+  ]
+}

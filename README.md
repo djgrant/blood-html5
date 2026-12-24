@@ -4,7 +4,24 @@ An HTML parser for [Blood](https://github.com/anomalyco/blood). It follows the
 [HTML Standard](https://html.spec.whatwg.org/multipage/parsing.html), so it makes the same tree as a browser does,
 also for source with mistakes.
 
+> This parser is based on [html5ever](https://github.com/servo/html5ever), the Rust parser of the
+> [Servo](https://servo.org) project. Its design and many of its rules were the model for this one, which was written
+> anew for Blood and follows the standard as it was in December 2026. Many thanks to html5ever's authors.
+
 Blood is pre-alpha, and so is this package. It was written with Blood 0.0.19.
+
+## Speed
+
+The time to parse a page to a tree and free it, on an Apple M1 Pro:
+
+| Page | Size | html5ever 0.40.1 | blood-html5 0.1.2 |
+|---|---:|---:|---:|
+| [HTML Standard, parsing](https://html.spec.whatwg.org/multipage/parsing.html) | 884 KB | 9.8 ms | 3.5 ms |
+| [Wikipedia, HTML](https://en.wikipedia.org/wiki/HTML) | 806 KB | 8.6 ms | 2.3 ms |
+| Text without markup | 1 MB | 0.12 ms | 0.13 ms |
+
+html5ever can also read a page in parts and build any kind of tree, which this parser can't. The programs are in
+[`bench/`](bench).
 
 ## Install
 

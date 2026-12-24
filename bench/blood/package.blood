@@ -1,0 +1,4 @@
+Package {
+    name: "bench"
+    deps: [Dep { name: "html5", source: .Git { url: "https://github.com/djgrant/blood-html5.git", tag: "v0.1.2" } }]
+}

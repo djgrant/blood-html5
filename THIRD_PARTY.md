@@ -8,7 +8,7 @@
   that folder.
 - `tests/data/tree` is from [web-platform-tests](https://github.com/web-platform-tests/wpt), under the licence in that
   folder.
-- The design takes after [html5ever](https://github.com/servo/html5ever), under this licence:
+- The design is based on [html5ever](https://github.com/servo/html5ever), under this licence:
 
 ```
 Copyright (c) 2014 The html5ever Project Developers
