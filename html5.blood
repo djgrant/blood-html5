@@ -39,7 +39,7 @@ pub fn parse_with(source: str, options: Options) -> Document {
     builder.finish()
 }
 
-/// Parses a whole document from UTF-8 bytes without copying the source into a `str`.
+/// Parses a whole document from bytes, which must be UTF-8. This saves copying them to a `str` first.
 pub fn parse_bytes(source: [u8], options: Options) -> Document fails { std.Malformed } {
     std.bytes.validate_utf8(source)?
     let builder = Builder.new(options)

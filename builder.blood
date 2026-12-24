@@ -103,8 +103,9 @@ struct Builder {
     table_text: str
     /// The byte of the source where that text has something other than whitespace.
     table_text_at: Option<u64>
-    /// Nodes (`<html>`, `<body>` or both) that received extra attributes from duplicate tags.
+    /// The elements that `add_attrs` added to: `<html>`, `<body>` or both.
     extended_nodes: Vec<u32>
+    /// All of the attributes of each of those, until `finish` gives them to the element.
     extended_attrs: Vec<Vec<Attr>>
     /// Whether the text of the token is only whitespace.
     blank: bool
@@ -281,29 +282,10 @@ fn Builder.has(b: Builder, scope: Scope, is_wanted: Open -> bool) -> bool {
     false
 }
 
-/// Whether `node` is open and nothing between hides it.
-fn Builder.has_node(b: Builder, scope: Scope, node: u32) -> bool {
-    let i = b.open.len()
-    while i > 0 {
-        i -= 1
-        let o = b.open[i]
-        if o.node == node { return true }
-        if ends_scope(o, scope) { return false }
-    }
-    false
-}
-
 fn Builder.has_tag(b: Builder, scope: Scope, tag: Tag) -> bool {
     if scope == .Button && tag == .P { return b.current().has_p }
     if scope == .Default && tag == .Select { return b.current().has_select }
-    let i = b.open.len()
-    while i > 0 {
-        i -= 1
-        let o = b.open[i]
-        if o.is(tag) { return true }
-        if ends_scope(o, scope) { return false }
-    }
-    false
+    b.has(scope) { o => o.is(tag) }
 }
 
 priv fn ends_scope(o: Open, scope: Scope) -> bool {
@@ -373,11 +355,7 @@ fn Builder.pop_through(mut b: Builder, is_last: Open -> bool) {
 }
 
 fn Builder.pop_through_tag(mut b: Builder, tag: Tag) {
-    while !b.open.is_empty() {
-        let found = b.current().is(tag)
-        b.pop()
-        if found { return }
-    }
+    b.pop_through() { o => o.is(tag) }
 }
 
 /// Ends the last element with the tag. It's an error if others in it are still open, other than those whose
@@ -695,7 +673,7 @@ fn Builder.adopt(mut b: Builder, t: Token, subject: Tag) {
             let _ = b.formatting.try_remove(entry)
             return
         }
-        if !b.has_node(.Default, element) { return b.unexpected(t) }
+        if !b.has(.Default, { o => o.node == element }) { return b.unexpected(t) }
         if b.current().node != element { b.unexpected(t) }
 
         let furthest = position + 1

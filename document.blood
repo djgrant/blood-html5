@@ -43,9 +43,10 @@ struct Node {
     kind: NodeKind
     ns: Ns
     tag: Tag
-    /// Element or doctype name, or text of a text, comment, or processing instruction node.
+    /// The name of an element or doctype, or what a text, comment or processing instruction contains.
     data: str
-    /// Slice in `Document.attrs` for an element.
+    /// Where the element's attributes are in `Document.attrs`. Copies of an element have the same ones, so
+    /// don't change them in place.
     attrs_start: u32
     attrs_len: u32
     parent: u32
@@ -53,7 +54,8 @@ struct Node {
     last: u32
     previous: u32
     next: u32
-    /// Link between `<template>` and its contents, or index into `Document.pi_targets` for a processing instruction.
+    /// From a `<template>` to its contents, and back. For a processing instruction, where its name is in
+    /// `Document.pi_targets`.
     other: u32
 }
 
@@ -67,9 +69,9 @@ pub struct Document {
     /// What is wrong with the source, if the options asked for that.
     pub errors: Vec<Error>
     priv nodes: Vec<Node>
-    /// Flat attribute storage shared across elements, including reopened formatting elements.
+    /// The attributes of all elements.
     priv attrs: Vec<Attr>
-    /// Targets of processing instructions, indexed by `Node.other`.
+    /// The names of the processing instructions.
     priv pi_targets: Vec<str>
     priv scripting: bool
 }

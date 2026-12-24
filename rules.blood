@@ -641,7 +641,7 @@ fn Builder.end_form(mut b: Builder, t: Token) {
     let form = b.form
     b.form = .None
     let .Some(node) = form else { return b.unexpected(t) }
-    if !b.has_node(.Default, node) { return b.unexpected(t) }
+    if !b.has(.Default, { o => o.node == node }) { return b.unexpected(t) }
     b.close_implied(.Other)
     if b.current().node != node { b.unexpected(t) }
     b.remove_open(node)

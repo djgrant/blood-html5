@@ -30,6 +30,7 @@ pub struct Tokenizer {
     pub errors: Vec<Error>
     /// The name of the last start tag. Its end tag is the only one that ends raw text.
     pub last_start_tag: str
+    /// The source, or an empty text if it was given as bytes.
     priv text: view str
     priv has_text: bool
     priv src: [u8]

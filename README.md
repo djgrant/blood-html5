@@ -9,7 +9,7 @@ Blood is pre-alpha, and so is this package. It was written with Blood 0.0.19.
 ## Install
 
 ```sh
-blood pkg add github:djgrant/blood-html5@v0.1.1
+blood pkg add github:djgrant/blood-html5@v0.1.2
 blood pkg lock
 ```
 
@@ -38,6 +38,7 @@ nodes that the parser took out of the tree again.
 |---|---|
 | `parse(source)` | Parses a document |
 | `parse_with(source, options)` | Parses a document with `Options` |
+| `parse_bytes(source, options)` | Parses a document from UTF-8 bytes, without copying them to a `str` first. Fails with `std.Malformed` if they aren't UTF-8 |
 | `parse_fragment(source, context, options)` | Parses the content of an element, as `innerHTML` does |
 | `Document.outer_html(node)`, `Document.inner_html(node)` | Write a node, or what is in it, as HTML |
 
@@ -54,15 +55,16 @@ The contents of a `<template>` aren't its children, so `following` leaves them o
 
 ## What it doesn't do
 
-- It takes a `str`. It doesn't find out the encoding of bytes, and it doesn't read a page in parts.
+- It takes a `str` or UTF-8 bytes. It doesn't find out the encoding of bytes, and it doesn't read a page in parts.
 - It doesn't run scripts, so `document.write` has no effect.
 - It ignores the parts of the standard that need a live page: declarative shadow roots, `<template for>` and
   `<selectedcontent>`.
 - It doesn't limit how deep elements can be nested, but browsers do. Some deep pages take time that grows with the square of
   their size.
 - It doesn't limit how large the tree gets. In `<p><b title="...">` followed by many `<p>x`, the standard repeats the
-  `<b>` in every paragraph. Reopened formatting elements share their attributes instead of copying them, though the
-  number of elements can still grow with the square of the page's size. So limit the size of pages that you don't trust.
+  `<b>` in every paragraph. The copies share their attributes in a `Document`, but not in what you write from it, such as
+  HTML. With many different formatting elements, the number of copies grows with the square of the page's size. So limit
+  the size of pages that you don't trust.
 
 ## Tests
 
