@@ -129,6 +129,23 @@ priv fn read_null(mut z: Tokenizer, mut out: str) {
     z.at += 1
 }
 
+/// Copies the source up to a byte in `stops`, or to the end.
+priv fn read_until_set(mut z: Tokenizer, mut out: str, stops: std.bytes.ByteSet) {
+    loop {
+        let end = stops.find_first(z.src, z.at) ?? z.src.len()
+        copy_to(mut z, mut out, end)
+        if at_end(z) { return }
+        let c = z.src[z.at]
+        if c == 0 {
+            read_null(mut z, mut out)
+        } else if c == '\r' {
+            read_return(mut z, mut out)
+        } else {
+            return
+        }
+    }
+}
+
 /// Copies the source up to a byte `a` or `b`, or to the end.
 priv fn read_until(mut z: Tokenizer, mut out: str, a: u8, b: u8) {
     loop {
@@ -146,14 +163,26 @@ priv fn read_until(mut z: Tokenizer, mut out: str, a: u8, b: u8) {
     }
 }
 
-/// Reads a name in lowercase, up to where `ends` says so.
-priv fn read_name(mut z: Tokenizer, ends: u8 -> bool) -> str {
+/// Reads a name in lowercase, stopping at whitespace, `>`, and optionally `/` or `=`.
+priv fn read_name(mut z: Tokenizer, stop_slash: bool, stop_eq: bool) -> str {
+    let src = z.src
+    let len = src.len()
     let start = z.at
     let i = start
     let plain = true
-    while i < z.src.len() && !ends(z.src[i]) {
-        let c = z.src[i]
-        if c == 0 || (c >= 'A' && c <= 'Z') { plain = false }
+    while i < len {
+        let c = src[i]
+        // Lowercase ASCII letters and non-ASCII bytes are all above 'Z' (90), so skip stop/case checks.
+        if c > 'Z' {
+            i += 1
+            continue
+        }
+        if c <= '>' {
+            if is_space(c) || c == '>' || (stop_slash && c == '/') || (stop_eq && c == '=') { break }
+            if c == 0 { plain = false }
+        } else if c >= 'A' {
+            plain = false
+        }
         i += 1
     }
     z.at = i
@@ -186,8 +215,19 @@ priv fn follows(z: Tokenizer, ahead: u64, word: str) -> bool {
 
 /// The bytes that text is read up to.
 priv const TEXT_STOPS: std.bytes.ByteSet = std.bytes.ByteSet.of(b"<&\x00\r")
+priv const RAW_STOPS: std.bytes.ByteSet = std.bytes.ByteSet.of(b"<\x00\r")
+priv const SCRIPT_ESC_STOPS: std.bytes.ByteSet = std.bytes.ByteSet.of(b"<-\x00\r")
+priv const PLAINTEXT_STOPS: std.bytes.ByteSet = std.bytes.ByteSet.of(b"\x00\r")
+priv const ATTR_DOUBLE_STOPS: std.bytes.ByteSet = std.bytes.ByteSet.of(b"\"&\x00\r")
+priv const ATTR_SINGLE_STOPS: std.bytes.ByteSet = std.bytes.ByteSet.of(b"'&\x00\r")
+priv const COMMENT_STOPS: std.bytes.ByteSet = std.bytes.ByteSet.of(b"-<\x00\r")
 
 priv fn read_data(mut z: Tokenizer, mut t: Token) {
+    if z.src[z.at] == '<' {
+        if starts_markup(mut z) { return read_markup(mut z, mut t) }
+        t.text.push("<")
+        z.at += 1
+    }
     loop {
         copy_to(mut z, mut t.text, TEXT_STOPS.find_first(z.src, z.at) ?? z.src.len())
         if at_end(z) { break }
@@ -287,9 +327,9 @@ priv fn read_own_end_tag(mut z: Tokenizer, mut t: Token) {
 }
 
 priv fn read_raw_text(mut z: Tokenizer, mut t: Token) {
-    let references: u8 = if z.state is .Rcdata { '&' } else { '<' }
+    let stops = if z.state is .Rcdata { TEXT_STOPS } else { RAW_STOPS }
     loop {
-        read_until(mut z, mut t.text, '<', references)
+        read_until_set(mut z, mut t.text, stops)
         if at_end(z) { break }
         if z.src[z.at] == '&' {
             read_reference(mut z, mut t.text, false)
@@ -319,7 +359,7 @@ priv fn read_script(mut z: Tokenizer, mut t: Token) {
     let hyphens: u64 = 0
     loop {
         let before = z.at
-        read_until(mut z, mut t.text, '<', if escape is .None { '<' } else { '-' })
+        read_until_set(mut z, mut t.text, if escape is .None { RAW_STOPS } else { SCRIPT_ESC_STOPS })
         if z.at > before { hyphens = 0 }
         // `>` isn't one of the bytes that the text stops at, so look at it here
         if at_end(z) { break }
@@ -358,8 +398,7 @@ priv fn read_script(mut z: Tokenizer, mut t: Token) {
 }
 
 priv fn read_plaintext(mut z: Tokenizer, mut t: Token) {
-    // no byte is 0xFF in UTF-8, so this reads to the end
-    read_until(mut z, mut t.text, 0xFF, 0xFF)
+    read_until_set(mut z, mut t.text, PLAINTEXT_STOPS)
     if !t.text.is_empty() { t.kind = .Text }
 }
 
@@ -401,13 +440,19 @@ priv fn read_cdata(mut z: Tokenizer, mut t: Token) {
 
 /// Reads a tag from the start of its name.
 priv fn read_tag(mut z: Tokenizer, mut t: Token, kind: Kind) {
-    t.name = read_name(mut z) { c => is_space(c) || c == '/' || c == '>' }
+    t.name = read_name(mut z, true, false)
+    if z.at < z.src.len() && z.src[z.at] == '>' {
+        z.at += 1
+        t.kind = kind
+        t.tag = tag_of(t.name)
+        return
+    }
     let has_attrs = false
     z.name_ends.clear()
     loop {
         skip_space(mut z)
         if at_end(z) {
-            drop_duplicates(mut z, mut t)
+            if t.attrs.len() > 1 { drop_duplicates(mut z, mut t) }
             error(mut z, .EofInTag, z.at)
             return
         }
@@ -428,7 +473,7 @@ priv fn read_tag(mut z: Tokenizer, mut t: Token, kind: Kind) {
             }
         }
     }
-    drop_duplicates(mut z, mut t)
+    if t.attrs.len() > 1 { drop_duplicates(mut z, mut t) }
     if kind is .EndTag {
         if has_attrs { error(mut z, .EndTagWithAttributes, z.at) }
         if t.self_closing { error(mut z, .EndTagWithTrailingSolidus, z.at) }
@@ -447,7 +492,7 @@ priv fn read_attr(mut z: Tokenizer, mut t: Token) {
         error(mut z, .UnexpectedEqualsSignBeforeAttributeName, start)
         z.at += 1
     }
-    let name = read_name(mut z) { c => is_space(c) || c == '/' || c == '>' || c == '=' }
+    let name = read_name(mut z, true, true)
     if equals_first { name = "=$name" }
     if z.report {
         for i in start..z.at {
@@ -484,8 +529,9 @@ priv fn read_attr_value(mut z: Tokenizer) -> str {
         return value
     }
     z.at += 1
+    let stops = if quote == '"' { ATTR_DOUBLE_STOPS } else { ATTR_SINGLE_STOPS }
     loop {
-        read_until(mut z, mut value, quote, '&')
+        read_until_set(mut z, mut value, stops)
         if at_end(z) { return value }
         if z.src[z.at] == quote { break }
         read_reference(mut z, mut value, true)
@@ -558,7 +604,7 @@ priv fn read_comment(mut z: Tokenizer, mut t: Token) {
         return
     }
     loop {
-        read_until(mut z, mut t.text, '-', '<')
+        read_until_set(mut z, mut t.text, COMMENT_STOPS)
         if at_end(z) { break }
         if z.src[z.at] == '<' {
             // `<!--` inside of a comment, unless the comment ends right there
@@ -668,7 +714,7 @@ priv fn read_doctype(mut z: Tokenizer, mut t: Token) {
         return
     }
     if at_end(z) { return end_in_doctype(mut z, mut t) }
-    t.name = read_name(mut z) { c => is_space(c) || c == '>' }
+    t.name = read_name(mut z, false, false)
     skip_space(mut z)
     if at_end(z) { return end_in_doctype(mut z, mut t) }
     if z.src[z.at] == '>' {
@@ -773,6 +819,42 @@ priv fn read_reference(mut z: Tokenizer, mut out: str, in_attr: bool) {
         out.push("&")
         z.at += 1
         return
+    }
+    // Fast path for the most common semicolon-terminated entities (no longer entity shares a `;` prefix).
+    let at = z.at
+    let rem = z.src.len() - at
+    match c {
+        'a' if rem >= 5 && z.src[at + 2] == 'm' && z.src[at + 3] == 'p' && z.src[at + 4] == ';' => {
+            out.push("&")
+            z.at = at + 5
+            return
+        }
+        'a' if rem >= 6 && z.src[at + 2] == 'p' && z.src[at + 3] == 'o' && z.src[at + 4] == 's' && z.src[at + 5] == ';' => {
+            out.push("'")
+            z.at = at + 6
+            return
+        }
+        'l' if rem >= 4 && z.src[at + 2] == 't' && z.src[at + 3] == ';' => {
+            out.push("<")
+            z.at = at + 4
+            return
+        }
+        'g' if rem >= 4 && z.src[at + 2] == 't' && z.src[at + 3] == ';' => {
+            out.push(">")
+            z.at = at + 4
+            return
+        }
+        'q' if rem >= 6 && z.src[at + 2] == 'u' && z.src[at + 3] == 'o' && z.src[at + 4] == 't' && z.src[at + 5] == ';' => {
+            out.push("\"")
+            z.at = at + 6
+            return
+        }
+        'n' if rem >= 6 && z.src[at + 2] == 'b' && z.src[at + 3] == 's' && z.src[at + 4] == 'p' && z.src[at + 5] == ';' => {
+            out.push("\u{a0}")
+            z.at = at + 6
+            return
+        }
+        _ => {}
     }
     if find_entity(z.src, z.at + 1) is .Some(found) {
         let end = z.at + 1 + entity_length(found)

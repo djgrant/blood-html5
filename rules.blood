@@ -33,18 +33,16 @@ fn Builder.apply(mut b: Builder, mut t: Token) {
 
 /// Applies the rules to text. Many modes treat whitespace on its own, so text is cut up for them.
 fn Builder.accept_text(mut b: Builder, mut t: Token) {
-    if !b.splits_text() {
-        b.blank = is_blank(t.text)
-        return b.apply(mut t)
-    }
+    if !b.splits_text() { return b.apply(mut t) }
     let text = std.mem.take(mut t.text)
     let start = t.at
     let from: u64 = 0
     while from < text.len() {
         // a run can change the mode, and then the rest may stay together
-        let end = if b.splits_text() { from + run_length(text[from..]) } else { text.len() }
+        let splits = b.splits_text()
+        let end = if splits { from + run_length(text[from..]) } else { text.len() }
         t.text = text[from..end].clone()
-        b.blank = is_blank(t.text)
+        b.blank = if splits { is_space(t.text.byte(0)) } else { false }
         if b.report {
             t.at = start
             t.at = t.source_of(from)
@@ -55,6 +53,7 @@ fn Builder.accept_text(mut b: Builder, mut t: Token) {
 }
 
 /// Whether the mode has a rule for whitespace.
+@inline
 fn Builder.splits_text(b: Builder) -> bool {
     !b.in_foreign() && b.mode is .Initial | .BeforeHtml | .BeforeHead | .InHead | .InHeadNoscript | .AfterHead
         | .InColumnGroup | .AfterBody | .InFrameset | .AfterFrameset | .AfterAfterBody | .AfterAfterFrameset
@@ -90,6 +89,7 @@ fn Builder.accept_doctype(mut b: Builder, t: Token) {
 }
 
 /// Whether the token goes to the rules for SVG and MathML.
+@inline
 fn Builder.is_foreign(b: Builder, t: Token) -> bool {
     if b.open.is_empty() || t.kind is .Eof { return false }
     let o = b.adjusted_current()
@@ -641,7 +641,7 @@ fn Builder.end_form(mut b: Builder, t: Token) {
     let form = b.form
     b.form = .None
     let .Some(node) = form else { return b.unexpected(t) }
-    if !b.has(.Default, { o => o.node == node }) { return b.unexpected(t) }
+    if !b.has_node(.Default, node) { return b.unexpected(t) }
     b.close_implied(.Other)
     if b.current().node != node { b.unexpected(t) }
     b.remove_open(node)
@@ -759,7 +759,7 @@ fn Builder.in_table_text(mut b: Builder, mut t: Token) -> Next {
     match t.kind {
         .Null => return b.ignore(t)
         .Text => {
-            if b.report && b.table_text_at.is_none() && !b.blank {
+            if b.report && b.table_text_at.is_none() && !is_blank(t.text) {
                 let blank = if is_space(t.text.byte(0)) { run_length(t.text) } else { 0 }
                 b.table_text_at = .Some(t.source_of(blank))
             }
@@ -1023,8 +1023,8 @@ fn Builder.in_foreign_content(mut b: Builder, mut t: Token) -> Next {
             b.insert_characters("\u{fffd}")
         }
         .Text => {
+            if b.frameset_ok && !is_blank(t.text) { b.frameset_ok = false }
             b.insert_characters(std.mem.take(mut t.text))
-            if !b.blank { b.frameset_ok = false }
         }
         .Comment | .ProcessingInstruction => return b.insert_aside(mut t, .None)
         .StartTag => {

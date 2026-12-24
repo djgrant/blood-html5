@@ -179,6 +179,7 @@ fn Builder.finish(move b: Builder) -> Document {
 }
 
 /// Whether SVG or MathML is what the tokenizer reads now.
+@inline
 fn Builder.in_foreign(b: Builder) -> bool {
     !b.open.is_empty() && b.adjusted_current().ns != .Html
 }
@@ -202,24 +203,40 @@ fn Builder.unexpected(mut b: Builder, t: Token) {
 
 // The stack of open elements
 
+@inline
 fn Builder.current(b: Builder) -> Open { b.open[b.open.len() - 1] }
 
 /// The current element, or the context of a fragment if only the root is open.
+@inline
 fn Builder.adjusted_current(b: Builder) -> Open {
     if b.open.len() == 1 && b.context is .Some(context) { return context }
     b.current()
 }
 
 /// Whether it's the html element with that tag.
+@inline
 fn Open.is(o: Open, tag: Tag) -> bool { o.tag == tag && o.ns == .Html }
 
+@inline
 fn Builder.current_is(b: Builder, tag: Tag) -> bool { b.current().is(tag) }
 
 fn Builder.push(mut b: Builder, o: Open) {
-    b.open.push(o)
-    b.update_scopes(b.open.len() - 1)
+    let entry = o
+    let len = b.open.len()
+    if len > 0 {
+        let below = b.open[len - 1]
+        entry.has_p = o.is(.P) || (below.has_p && !ends_scope(o, .Button))
+        entry.has_select = o.is(.Select) || (below.has_select && !ends_scope(o, .Default))
+        entry.in_template = o.is(.Template) || below.in_template
+    } else {
+        entry.has_p = o.is(.P)
+        entry.has_select = o.is(.Select)
+        entry.in_template = o.is(.Template)
+    }
+    b.open.push(entry)
 }
 
+@inline
 fn Builder.pop(mut b: Builder) { let _ = b.open.try_pop() }
 
 /// Sets what the elements from `i` up say about scopes. This is needed after changes below the last element.
@@ -264,10 +281,29 @@ fn Builder.has(b: Builder, scope: Scope, is_wanted: Open -> bool) -> bool {
     false
 }
 
+/// Whether `node` is open and nothing between hides it.
+fn Builder.has_node(b: Builder, scope: Scope, node: u32) -> bool {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        let o = b.open[i]
+        if o.node == node { return true }
+        if ends_scope(o, scope) { return false }
+    }
+    false
+}
+
 fn Builder.has_tag(b: Builder, scope: Scope, tag: Tag) -> bool {
     if scope == .Button && tag == .P { return b.current().has_p }
     if scope == .Default && tag == .Select { return b.current().has_select }
-    b.has(scope) { o => o.is(tag) }
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        let o = b.open[i]
+        if o.is(tag) { return true }
+        if ends_scope(o, scope) { return false }
+    }
+    false
 }
 
 priv fn ends_scope(o: Open, scope: Scope) -> bool {
@@ -337,7 +373,11 @@ fn Builder.pop_through(mut b: Builder, is_last: Open -> bool) {
 }
 
 fn Builder.pop_through_tag(mut b: Builder, tag: Tag) {
-    b.pop_through() { o => o.is(tag) }
+    while !b.open.is_empty() {
+        let found = b.current().is(tag)
+        b.pop()
+        if found { return }
+    }
 }
 
 /// Ends the last element with the tag. It's an error if others in it are still open, other than those whose
@@ -348,8 +388,9 @@ fn Builder.close(mut b: Builder, t: Token, tag: Tag) {
     b.pop_through_tag(tag)
 }
 
+@inline
 fn Builder.close_p(mut b: Builder, t: Token) {
-    if b.has_tag(.Button, .P) { b.close(t, .P) }
+    if b.current().has_p { b.close(t, .P) }
 }
 
 /// Ends elements until the current one `is_context`, or is a `<template>` or the root.
@@ -396,8 +437,17 @@ fn Builder.set_template_mode(mut b: Builder, mode: Mode) {
 // Inserting nodes
 
 /// Where a node goes that is inserted into `target`.
+@inline
 fn Builder.place_in(b: Builder, target: Open) -> Place {
-    if b.foster_parenting && target.ns == .Html && target.tag is .Table | .Tbody | .Tfoot | .Thead | .Tr {
+    if !b.foster_parenting {
+        if target.tag != .Template { return Place { parent: target.node, before: NONE } }
+        return b.end_of(target.node)
+    }
+    b.place_foster(target)
+}
+
+priv fn Builder.place_foster(b: Builder, target: Open) -> Place {
+    if target.ns == .Html && target.tag is .Table | .Tbody | .Tfoot | .Thead | .Tr {
         let i = b.open.len()
         while i > 0 {
             i -= 1
@@ -596,7 +646,16 @@ fn Builder.insert_formatting(mut b: Builder, mut t: Token) {
 }
 
 /// Opens the formatting elements again that were closed by something other than their end tag.
+@inline
 fn Builder.reopen_formatting(mut b: Builder) {
+    let len = b.formatting.len()
+    if len == 0 { return }
+    let last = b.formatting[len - 1].node
+    if last == NONE || last == b.current().node { return }
+    b.reopen_formatting_slow()
+}
+
+priv fn Builder.reopen_formatting_slow(mut b: Builder) {
     let i = b.formatting.len()
     while i > 0 && !b.is_marker_or_open(i - 1) { i -= 1 }
     while i < b.formatting.len() {
@@ -617,7 +676,17 @@ fn Builder.is_marker_or_open(b: Builder, i: u64) -> bool {
 /// The adoption agency algorithm, which sorts out `<b><p></b></p>`. The steps are those of the standard:
 /// https://html.spec.whatwg.org/multipage/parsing.html#adoption-agency-algorithm
 fn Builder.adopt(mut b: Builder, t: Token, subject: Tag) {
-    if b.current_is(subject) && b.formatting_index(b.current().node).is_none() { return b.pop() }
+    let cur = b.current()
+    if cur.is(subject) {
+        let flen = b.formatting.len()
+        // Fast path for well-nested formatting elements (`<b>...</b>`): top of both stacks.
+        if flen > 0 && b.formatting[flen - 1].node == cur.node {
+            b.pop()
+            let _ = b.formatting.try_pop()
+            return
+        }
+        if b.formatting_index(cur.node).is_none() { return b.pop() }
+    }
     for _ in 0..8 {
         let .Some(entry) = b.last_formatting(subject) else { return b.close_any(t, subject) }
         let element = b.formatting[entry].node
@@ -626,7 +695,7 @@ fn Builder.adopt(mut b: Builder, t: Token, subject: Tag) {
             let _ = b.formatting.try_remove(entry)
             return
         }
-        if !b.has(.Default, { o => o.node == element }) { return b.unexpected(t) }
+        if !b.has_node(.Default, element) { return b.unexpected(t) }
         if b.current().node != element { b.unexpected(t) }
 
         let furthest = position + 1
