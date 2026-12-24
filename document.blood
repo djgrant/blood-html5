@@ -43,17 +43,17 @@ struct Node {
     kind: NodeKind
     ns: Ns
     tag: Tag
-    /// The name of an element or doctype, or the target of a processing instruction.
-    name: str
-    /// Text, or what a comment or processing instruction contains.
-    text: str
-    attrs: Vec<Attr>
+    /// Element or doctype name, or text of a text, comment, or processing instruction node.
+    data: str
+    /// Slice in `Document.attrs` for an element.
+    attrs_start: u32
+    attrs_len: u32
     parent: u32
     first: u32
     last: u32
     previous: u32
     next: u32
-    /// From a `<template>` to its contents, and back.
+    /// Link between `<template>` and its contents, or index into `Document.pi_targets` for a processing instruction.
     other: u32
 }
 
@@ -67,12 +67,25 @@ pub struct Document {
     /// What is wrong with the source, if the options asked for that.
     pub errors: Vec<Error>
     priv nodes: Vec<Node>
+    /// Flat attribute storage shared across elements, including reopened formatting elements.
+    priv attrs: Vec<Attr>
+    /// Targets of processing instructions, indexed by `Node.other`.
+    priv pi_targets: Vec<str>
     priv scripting: bool
 }
 
 priv fn new_document(root: NodeKind, scripting: bool) -> Document {
-    let document = Document { quirks: .No, public_id: "", system_id: "", errors: [], nodes: [], scripting }
-    let _ = document.add(root, "", "")
+    let document = Document {
+        quirks: .No
+        public_id: ""
+        system_id: ""
+        errors: []
+        nodes: []
+        attrs: []
+        pi_targets: []
+        scripting
+    }
+    let _ = document.add(root, "")
     document
 }
 
@@ -92,12 +105,27 @@ pub fn Document.ns(d: Document, node: u32) -> Ns { d.nodes[node.to_u64()].ns }
 pub fn Document.tag(d: Document, node: u32) -> Tag { d.nodes[node.to_u64()].tag }
 
 /// The name of an element or doctype, or the target of a processing instruction. It's empty for others.
-pub fn Document.name(d: Document, node: u32) -> view str { d.nodes[node.to_u64()].name }
+pub fn Document.name(d: Document, node: u32) -> view str {
+    match d.nodes[node.to_u64()].kind {
+        .Element | .Doctype => d.nodes[node.to_u64()].data
+        .ProcessingInstruction => d.pi_targets[d.nodes[node.to_u64()].other.to_u64()]
+        _ => ""
+    }
+}
 
 /// Text, or what a comment or processing instruction contains. It's empty for others.
-pub fn Document.text(d: Document, node: u32) -> view str { d.nodes[node.to_u64()].text }
+pub fn Document.text(d: Document, node: u32) -> view str {
+    match d.nodes[node.to_u64()].kind {
+        .Text | .Comment | .ProcessingInstruction => d.nodes[node.to_u64()].data
+        _ => ""
+    }
+}
 
-pub fn Document.attrs(d: Document, node: u32) -> [Attr] { d.nodes[node.to_u64()].attrs }
+pub fn Document.attrs(d: Document, node: u32) -> [Attr] {
+    let start = d.nodes[node.to_u64()].attrs_start.to_u64()
+    let len = d.nodes[node.to_u64()].attrs_len.to_u64()
+    d.attrs[start..start + len]
+}
 
 /// The value of an attribute without a namespace.
 pub fn Document.attr(d: Document, node: u32, name: str) -> Option<str> {
@@ -137,7 +165,7 @@ pub fn Document.contents(d: Document, node: u32) -> Option<u32> {
 
 /// The `<template>` that a `.Fragment` is the contents of.
 pub fn Document.host(d: Document, node: u32) -> Option<u32> {
-    if d.is_element(node) { .None } else { some_node(d.nodes[node.to_u64()].other) }
+    if d.kind(node) is .Fragment { some_node(d.nodes[node.to_u64()].other) } else { .None }
 }
 
 priv fn some_node(link: u32) -> Option<u32> {
@@ -147,15 +175,15 @@ priv fn some_node(link: u32) -> Option<u32> {
 // Building a document
 
 /// Adds a node that isn't in the tree yet.
-fn Document.add(mut d: Document, kind: NodeKind, move name: str, move text: str) -> u32 {
+fn Document.add(mut d: Document, kind: NodeKind, move data: str) -> u32 {
     let node = d.count()
     d.nodes.push(Node {
         kind
         ns: .Html
         tag: .Other
-        name
-        text
-        attrs: []
+        data
+        attrs_start: 0
+        attrs_len: 0
         parent: NONE
         first: NONE
         last: NONE
@@ -164,6 +192,22 @@ fn Document.add(mut d: Document, kind: NodeKind, move name: str, move text: str)
         other: NONE
     })
     node
+}
+
+/// Appends attributes into `d.attrs`, keeping `attrs`'s capacity, and returns `(start, len)`.
+fn Document.store_attrs(mut d: Document, mut attrs: Vec<Attr>) -> (u32, u32) {
+    let len = attrs.len().to_u32()
+    if len == 0 { return (0, 0) }
+    let start = d.attrs.len().to_u32()
+    for a in mut attrs {
+        d.attrs.push(Attr {
+            name: std.mem.take(mut a.name)
+            value: std.mem.take(mut a.value)
+            ns: a.ns
+        })
+    }
+    attrs.clear()
+    (start, len)
 }
 
 /// Puts a node that has no parent before a child of `parent`, or after all of them if `before` is `NONE`.
@@ -201,12 +245,12 @@ priv fn move_children(mut d: Document, from: u32, to: u32) {
 }
 
 /// Inserts text, as a part of the text node before it if there is one.
-priv fn insert_text(mut d: Document, text: str, parent: u32, before: u32) {
+priv fn insert_text(mut d: Document, move text: str, parent: u32, before: u32) {
     let previous = if before == NONE { d.nodes[parent.to_u64()].last } else { d.nodes[before.to_u64()].previous }
     if previous != NONE && d.kind(previous) is .Text {
-        d.nodes[previous.to_u64()].text.push(text)
+        d.nodes[previous.to_u64()].data.push(text)
     } else {
-        let node = d.add(.Text, "", text.clone())
+        let node = d.add(.Text, text)
         insert_node(mut d, node, parent, before)
     }
 }

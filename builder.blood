@@ -103,8 +103,9 @@ struct Builder {
     table_text: str
     /// The byte of the source where that text has something other than whitespace.
     table_text_at: Option<u64>
-    /// The elements that `add_attrs` added to: `<html>`, `<body>` or both.
-    extended: Vec<u32>
+    /// Nodes (`<html>`, `<body>` or both) that received extra attributes from duplicate tags.
+    extended_nodes: Vec<u32>
+    extended_attrs: Vec<Vec<Attr>>
     /// Whether the text of the token is only whitespace.
     blank: bool
     /// Whether the `/` of a self-closing tag did something.
@@ -133,7 +134,8 @@ fn Builder.new(options: Options) -> Builder {
         skip_newline: false
         table_text: ""
         table_text_at: .None
-        extended: []
+        extended_nodes: []
+        extended_attrs: []
         blank: false
         acknowledged: false
         scripting: options.scripting
@@ -150,7 +152,7 @@ fn Builder.for_fragment(context: Context, options: Options) -> Builder {
     // the root is a node that is never open, so this only says that there is a form
     if context.in_form || (context.ns == .Html && tag == .Form) { b.form = .Some(0) }
     if context.ns == .Html && tag == .Template { b.template_modes.push(.InTemplate) }
-    b.open_root([])
+    b.open_root_empty()
     b.reset_mode()
     b
 }
@@ -158,7 +160,14 @@ fn Builder.for_fragment(context: Context, options: Options) -> Builder {
 /// The document, once every token was accepted.
 fn Builder.finish(move b: Builder) -> Document {
     let document = std.mem.replace(mut b.document, new_document(.Document, false))
-    for node in b.extended { let _ = drop_repeated(mut document.nodes[node.to_u64()].attrs) }
+    for i in 0..b.extended_nodes.len() {
+        let node = b.extended_nodes[i]
+        let extra = std.mem.take(mut b.extended_attrs[i])
+        let _ = drop_repeated(mut extra)
+        let (start, len) = document.store_attrs(mut extra)
+        document.nodes[node.to_u64()].attrs_start = start
+        document.nodes[node.to_u64()].attrs_len = len
+    }
     if b.context.is_some() {
         // the nodes are in the `<html>` element that the rules need. The caller didn't ask for that one
         let html = b.html
@@ -409,10 +418,10 @@ fn Builder.end_of(b: Builder, node: u32) -> Place {
     Place { parent: b.document.contents(node) ?? node, before: NONE }
 }
 
-/// Inserts an element for a start tag and leaves it open. Takes the token's attributes.
+/// Inserts an element for a start tag and leaves it open. Moves the token's attributes into the document.
 fn Builder.insert(mut b: Builder, mut t: Token, ns: Ns) -> u32 {
     let place = b.place_in(b.current())
-    let node = b.new_element(t.name.clone(), t.tag, ns, std.mem.take(mut t.attrs))
+    let node = b.new_element(std.mem.take(mut t.name), t.tag, ns, mut t.attrs)
     insert_node(mut b.document, node, place.parent, place.before)
     node
 }
@@ -429,20 +438,22 @@ fn Builder.insert_void(mut b: Builder, mut t: Token) {
 /// Inserts an element that the source leaves out.
 fn Builder.insert_missing(mut b: Builder, name: str, tag: Tag) -> u32 {
     let place = b.place_in(b.current())
-    let node = b.new_element(name.clone(), tag, .Html, [])
+    let node = b.new_empty_element(name.clone(), tag, .Html)
     insert_node(mut b.document, node, place.parent, place.before)
     node
 }
 
 /// Makes an element and opens it, but doesn't put it in the tree.
-fn Builder.new_element(mut b: Builder, move name: str, tag: Tag, ns: Ns, move attrs: Vec<Attr>) -> u32 {
+fn Builder.new_element(mut b: Builder, move name: str, tag: Tag, ns: Ns, mut attrs: Vec<Attr>) -> u32 {
     let takes = ns != .Html && takes_html(ns, tag, attrs)
-    let node = b.document.add(.Element, name, "")
+    let (attrs_start, attrs_len) = b.document.store_attrs(mut attrs)
+    let node = b.document.add(.Element, name)
     b.document.nodes[node.to_u64()].ns = ns
     b.document.nodes[node.to_u64()].tag = tag
-    b.document.nodes[node.to_u64()].attrs = attrs
+    b.document.nodes[node.to_u64()].attrs_start = attrs_start
+    b.document.nodes[node.to_u64()].attrs_len = attrs_len
     if tag == .Template && ns == .Html {
-        let contents = b.document.add(.Fragment, "", "")
+        let contents = b.document.add(.Fragment, "")
         b.document.nodes[contents.to_u64()].other = node
         b.document.nodes[node.to_u64()].other = contents
     }
@@ -450,17 +461,29 @@ fn Builder.new_element(mut b: Builder, move name: str, tag: Tag, ns: Ns, move at
     node
 }
 
-/// Makes an element with the name and attributes of another. It isn't open or in the tree.
+/// Makes an element with no attributes and opens it, without putting it in the tree.
+fn Builder.new_empty_element(mut b: Builder, move name: str, tag: Tag, ns: Ns) -> u32 {
+    let node = b.document.add(.Element, name)
+    b.document.nodes[node.to_u64()].ns = ns
+    b.document.nodes[node.to_u64()].tag = tag
+    b.push(Open { node, ns, tag, takes_html: false })
+    node
+}
+
+/// Makes an element sharing the name and attribute slice of another. It isn't open or in the tree.
 fn Builder.copy_element(mut b: Builder, node: u32) -> Open {
-    let name = b.document.name(node).to_owned()
-    let tag = b.document.tag(node)
-    let attrs = b.document.nodes[node.to_u64()].attrs.clone()
-    let copy = b.new_element(name, tag, .Html, attrs)
-    b.pop()
+    let name = b.document.nodes[node.to_u64()].data.clone()
+    let tag = b.document.nodes[node.to_u64()].tag
+    let attrs_start = b.document.nodes[node.to_u64()].attrs_start
+    let attrs_len = b.document.nodes[node.to_u64()].attrs_len
+    let copy = b.document.add(.Element, name)
+    b.document.nodes[copy.to_u64()].tag = tag
+    b.document.nodes[copy.to_u64()].attrs_start = attrs_start
+    b.document.nodes[copy.to_u64()].attrs_len = attrs_len
     Open { node: copy, ns: .Html, tag, takes_html: false }
 }
 
-fn Builder.insert_characters(mut b: Builder, text: str) {
+fn Builder.insert_characters(mut b: Builder, move text: str) {
     let place = b.place_in(b.current())
     insert_text(mut b.document, text, place.parent, place.before)
 }
@@ -469,24 +492,51 @@ fn Builder.insert_characters(mut b: Builder, text: str) {
 fn Builder.insert_aside(mut b: Builder, mut t: Token, parent: Option<u32>) -> Next {
     let place = if parent is .Some(p) { Place { parent: p, before: NONE } } else { b.place_in(b.current()) }
     let kind: NodeKind = if t.kind is .Comment { .Comment } else { .ProcessingInstruction }
-    let node = b.document.add(kind, t.name.clone(), std.mem.take(mut t.text))
+    let node = b.document.add(kind, std.mem.take(mut t.text))
+    if kind is .ProcessingInstruction {
+        let target_idx = b.document.pi_targets.len().to_u32()
+        b.document.pi_targets.push(std.mem.take(mut t.name))
+        b.document.nodes[node.to_u64()].other = target_idx
+    }
     insert_node(mut b.document, node, place.parent, place.before)
     .Done
 }
 
-/// Makes the `<html>` element.
-fn Builder.open_root(mut b: Builder, move attrs: Vec<Attr>) {
-    let node = b.new_element("html", .Html, .Html, attrs)
+/// Makes the `<html>` element from a start tag.
+fn Builder.open_root(mut b: Builder, mut attrs: Vec<Attr>) {
+    let node = b.new_element("html", .Html, .Html, mut attrs)
+    b.html = node
+    insert_node(mut b.document, node, 0, NONE)
+}
+
+/// Makes an `<html>` element with no attributes.
+fn Builder.open_root_empty(mut b: Builder) {
+    let node = b.new_empty_element("html", .Html, .Html)
     b.html = node
     insert_node(mut b.document, node, 0, NONE)
 }
 
 /// Adds the attributes of a second `<html>` or `<body>` to the first. `finish` removes those that the first
 /// already had, as looking for them at every tag is slow if there are many.
-fn Builder.add_attrs(mut b: Builder, node: u32, t: Token) {
+fn Builder.add_attrs(mut b: Builder, node: u32, mut t: Token) {
     if t.attrs.is_empty() { return }
-    for a in t.attrs { b.document.nodes[node.to_u64()].attrs.push(a.clone()) }
-    if !b.extended.contains(node) { b.extended.push(node) }
+    let slot = for i in 0..b.extended_nodes.len() {
+        if b.extended_nodes[i] == node { break i }
+    } else {
+        let existing: Vec<Attr> = []
+        for a in b.document.attrs(node) { existing.push(a.clone()) }
+        b.extended_nodes.push(node)
+        b.extended_attrs.push(existing)
+        b.extended_nodes.len() - 1
+    }
+    for a in mut t.attrs {
+        b.extended_attrs[slot].push(Attr {
+            name: std.mem.take(mut a.name)
+            value: std.mem.take(mut a.value)
+            ns: a.ns
+        })
+    }
+    t.attrs.clear()
 }
 
 /// Inserts an element whose content is only text.

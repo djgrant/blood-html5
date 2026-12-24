@@ -81,7 +81,7 @@ fn Builder.accept_doctype(mut b: Builder, t: Token) {
     if b.mode is .InTableText { b.flush_table_text(t) }
     if b.mode != .Initial { return b.unexpected(t) }
     if !is_modern_doctype(t) { b.error(.ObsoleteDoctype, t) }
-    let node = b.document.add(.Doctype, t.name.clone(), "")
+    let node = b.document.add(.Doctype, t.name.clone())
     insert_node(mut b.document, node, 0, NONE)
     b.document.public_id = t.public_id.clone() ?? ""
     b.document.system_id = t.system_id.clone() ?? ""
@@ -174,12 +174,12 @@ fn Builder.before_html(mut b: Builder, mut t: Token) -> Next {
     if b.is_blank_text(t) { return .Done }
     if is_aside(t) { return b.insert_aside(mut t, .Some(0)) }
     if is_start(t, .Html) {
-        b.open_root(std.mem.take(mut t.attrs))
+        b.open_root(mut t.attrs)
         b.mode = .BeforeHead
         return .Done
     }
     if t.kind is .EndTag && !is_opening_end(t) && t.tag != .Head { return b.ignore(t) }
-    b.open_root([])
+    b.open_root_empty()
     b.again_in(.BeforeHead)
 }
 
@@ -199,7 +199,7 @@ fn Builder.before_head(mut b: Builder, mut t: Token) -> Next {
 
 fn Builder.in_head(mut b: Builder, mut t: Token) -> Next {
     if b.is_blank_text(t) {
-        b.insert_characters(t.text)
+        b.insert_characters(std.mem.take(mut t.text))
         return .Done
     }
     if is_aside(t) { return b.insert_aside(mut t, .None) }
@@ -287,7 +287,7 @@ fn Builder.in_head_noscript(mut b: Builder, mut t: Token) -> Next {
 
 fn Builder.after_head(mut b: Builder, mut t: Token) -> Next {
     if b.is_blank_text(t) {
-        b.insert_characters(t.text)
+        b.insert_characters(std.mem.take(mut t.text))
         return .Done
     }
     if is_aside(t) { return b.insert_aside(mut t, .None) }
@@ -330,7 +330,7 @@ fn Builder.in_body(mut b: Builder, mut t: Token) -> Next {
     match t.kind {
         .Null | .Doctype => b.ignore(t)
         .Text => {
-            b.body_text(t.text)
+            b.body_text(std.mem.take(mut t.text))
             .Done
         }
         .Comment | .ProcessingInstruction => b.insert_aside(mut t, .None)
@@ -344,10 +344,10 @@ fn Builder.in_body(mut b: Builder, mut t: Token) -> Next {
     }
 }
 
-fn Builder.body_text(mut b: Builder, text: str) {
+fn Builder.body_text(mut b: Builder, move text: str) {
     b.reopen_formatting()
-    b.insert_characters(text)
     if b.frameset_ok && !is_blank(text) { b.frameset_ok = false }
+    b.insert_characters(text)
 }
 
 /// It's an error if the body ends while elements are open that need an end tag.
@@ -364,14 +364,14 @@ fn Builder.start_in_body(mut b: Builder, mut t: Token) -> Next {
     match t.tag {
         .Html => {
             b.unexpected(t)
-            if !b.in_template() { b.add_attrs(b.open[0].node, t) }
+            if !b.in_template() { b.add_attrs(b.open[0].node, mut t) }
         }
         .Base | .Basefont | .Bgsound | .Link | .Meta | .Noframes | .Script | .Style | .Template | .Title => return b.in_head(mut t)
         .Body => {
             b.unexpected(t)
             if b.open.len() > 1 && b.open[1].is(.Body) && !b.in_template() {
                 b.frameset_ok = false
-                b.add_attrs(b.open[1].node, t)
+                b.add_attrs(b.open[1].node, mut t)
             }
         }
         .Frameset => {
@@ -650,7 +650,7 @@ fn Builder.end_form(mut b: Builder, t: Token) {
 /// In `<style>`, `<title>` and the like.
 fn Builder.in_text(mut b: Builder, mut t: Token) -> Next {
     if t.kind is .Text {
-        b.insert_characters(t.text)
+        b.insert_characters(std.mem.take(mut t.text))
         return .Done
     }
     let ended = t.kind is .EndTag
@@ -805,7 +805,7 @@ priv fn is_table_part(tag: Tag) -> bool {
 
 fn Builder.in_column_group(mut b: Builder, mut t: Token) -> Next {
     if b.is_blank_text(t) {
-        b.insert_characters(t.text)
+        b.insert_characters(std.mem.take(mut t.text))
         return .Done
     }
     if is_aside(t) { return b.insert_aside(mut t, .None) }
@@ -950,7 +950,7 @@ fn Builder.after_body(mut b: Builder, mut t: Token) -> Next {
 
 fn Builder.in_frameset(mut b: Builder, mut t: Token) -> Next {
     if b.is_blank_text(t) {
-        b.insert_characters(t.text)
+        b.insert_characters(std.mem.take(mut t.text))
         return .Done
     }
     if is_aside(t) { return b.insert_aside(mut t, .None) }
@@ -984,7 +984,7 @@ fn Builder.in_frameset(mut b: Builder, mut t: Token) -> Next {
 
 fn Builder.after_frameset(mut b: Builder, mut t: Token) -> Next {
     if b.is_blank_text(t) {
-        b.insert_characters(t.text)
+        b.insert_characters(std.mem.take(mut t.text))
         return .Done
     }
     if is_aside(t) { return b.insert_aside(mut t, .None) }
@@ -1023,7 +1023,7 @@ fn Builder.in_foreign_content(mut b: Builder, mut t: Token) -> Next {
             b.insert_characters("\u{fffd}")
         }
         .Text => {
-            b.insert_characters(t.text)
+            b.insert_characters(std.mem.take(mut t.text))
             if !b.blank { b.frameset_ok = false }
         }
         .Comment | .ProcessingInstruction => return b.insert_aside(mut t, .None)
