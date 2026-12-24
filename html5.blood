@@ -39,6 +39,18 @@ pub fn parse_with(source: str, options: Options) -> Document {
     builder.finish()
 }
 
+/// Parses a whole document from UTF-8 bytes without copying the source into a `str`.
+pub fn parse_bytes(source: [u8], options: Options) -> Document fails { std.Malformed } {
+    std.bytes.validate_utf8(source)?
+    let builder = Builder.new(options)
+    let start: u64 = if source.len() >= 3 && source[0] == 0xEF && source[1] == 0xBB && source[2] == 0xBF { 3 } else { 0 }
+    let tokenizer = Tokenizer.from_bytes(source, options)
+    tokenizer.state = .Data
+    tokenizer.at = start
+    run_with(mut tokenizer, mut builder)
+    builder.finish()
+}
+
 /// Parses the content of an element. The nodes are the children of the root, which is a `.Fragment`.
 pub fn parse_fragment(source: str, context: Context, options: Options) -> Document {
     let builder = Builder.for_fragment(context, options)
@@ -51,6 +63,10 @@ priv fn run(source: str, start: u64, options: Options, state: State, mut builder
     let tokenizer = Tokenizer.new(source, options)
     tokenizer.state = state
     tokenizer.at = start
+    run_with(mut tokenizer, mut builder)
+}
+
+priv fn run_with(mut tokenizer: Tokenizer, mut builder: Builder) {
     let token = Token.new()
     loop {
         tokenizer.in_foreign = builder.in_foreign()
@@ -62,7 +78,9 @@ priv fn run(source: str, start: u64, options: Options, state: State, mut builder
         }
         if token.kind is .Eof { break }
     }
-    builder.document.errors = in_source_order(std.mem.take(mut tokenizer.errors), builder.errors)
+    if builder.report {
+        builder.document.errors = in_source_order(std.mem.take(mut tokenizer.errors), builder.errors)
+    }
 }
 
 /// How the tokenizer reads the content of an element.

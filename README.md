@@ -61,8 +61,8 @@ The contents of a `<template>` aren't its children, so `following` leaves them o
 - It doesn't limit how deep elements can be nested, but browsers do. Some deep pages take time that grows with the square of
   their size.
 - It doesn't limit how large the tree gets. In `<p><b title="...">` followed by many `<p>x`, the standard repeats the
-  `<b>` in every paragraph, and each copy here has its own copy of the attributes. A page of 32 KB can make 64 MB of
-  them, and that also grows with the square of the page's size. So limit the size of pages that you don't trust.
+  `<b>` in every paragraph. Reopened formatting elements share their attributes instead of copying them, though the
+  number of elements can still grow with the square of the page's size. So limit the size of pages that you don't trust.
 
 ## Tests
 

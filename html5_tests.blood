@@ -321,3 +321,39 @@ test "long tags and text in many pieces need little time" {
         assert marked.errors.len() == 100002
     }
 }
+
+test "reopened formatting elements share attributes without copying" {
+    let big = "a".repeat(2000)
+    let source = "<p><b title=\"$big\" data-x=\"$big\">${"<p>x".repeat(500)}"
+    let before = std.perf.heap_bytes()
+    let d = parse(source)
+    let used = std.perf.heap_bytes() - before
+    // Without attribute sharing, 500 copies of 4 KB would allocate > 2 MB.
+    assert used < 512 * 1024
+    let body = found(d.last_child(found(d.first_child(0))))
+    let last_p = found(d.last_child(body))
+    let last_b = found(d.first_child(last_p))
+    assert d.tag(last_b) == .B && d.attr(last_b, "title") == .Some(big.clone()) && d.attr(last_b, "data-x") == .Some(big)
+}
+
+test "parse_bytes matches parse_with and rejects invalid UTF-8" {
+    let samples: Vec<str> = [
+        "\u{feff}<!DOCTYPE html><p id=a>Hi &amp; <b>there",
+        "<svg viewbox='0 0 1 1'><use xlink:href='#a'/></svg>",
+        "<?target data?>",
+        "<p a a>\u{1}",
+    ]
+    for s in samples {
+        let opts = Options { errors: true }
+        let from_str = parse_with(s, opts)
+        let bytes: [u8] = s
+        let from_bytes = (try parse_bytes(bytes, opts)).ok()
+        assert from_bytes is .Some(_)
+        if from_bytes is .Some(d) {
+            assert d.outer_html(0) == from_str.outer_html(0)
+            assert d.errors == from_str.errors
+        }
+    }
+    let bad: [u8] = [0xFF, 0xFE]
+    assert (try parse_bytes(bad, Options {})).is_err()
+}

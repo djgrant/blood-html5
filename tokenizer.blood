@@ -31,6 +31,7 @@ pub struct Tokenizer {
     /// The name of the last start tag. Its end tag is the only one that ends raw text.
     pub last_start_tag: str
     priv text: view str
+    priv has_text: bool
     priv src: [u8]
     priv at: u64
     priv report: bool
@@ -46,6 +47,26 @@ pub fn Tokenizer.new(source: str, options: Options) -> Tokenizer from source {
         errors: []
         last_start_tag: ""
         text: source
+        has_text: true
+        src: source
+        at: 0
+        report: options.errors
+        processing_instructions: options.processing_instructions
+        name_ends: []
+    }
+    if options.errors { check_input(source, mut z.errors) }
+    z
+}
+
+/// Creates a tokenizer over pre-validated UTF-8 bytes without copying into a `str`.
+fn Tokenizer.from_bytes(source: [u8], options: Options) -> Tokenizer from source {
+    let z = Tokenizer {
+        state: .Data
+        in_foreign: false
+        errors: []
+        last_start_tag: ""
+        text: ""
+        has_text: false
         src: source
         at: 0
         report: options.errors
@@ -107,11 +128,39 @@ priv fn error(mut z: Tokenizer, code: Code, at: u64) {
     if z.report { z.errors.push(Error { code, at }) }
 }
 
+/// Copies `z.src[from..to]` into a new `str`.
+@inline
+priv fn slice_str(z: Tokenizer, from: u64, to: u64) -> str {
+    if z.has_text {
+        z.text[from..to].clone()
+    } else {
+        // `from_bytes` only runs on validated UTF-8, and slices always end on an ASCII byte or EOF.
+        let s = (try std.text.from_utf8_slice(z.src[from..to])).ok()
+        assert s is .Some(_)
+        s ?? ""
+    }
+}
+
+/// Appends `z.src[from..to]` onto `out`.
+@inline
+priv fn push_slice(z: Tokenizer, mut out: str, from: u64, to: u64) {
+    if z.has_text {
+        out.push(z.text[from..to])
+    } else if out.is_empty() {
+        let s = (try std.text.from_utf8_slice(z.src[from..to])).ok()
+        assert s is .Some(_)
+        out = s ?? ""
+    } else {
+        let ok = (try std.text.push_utf8(mut out, z.src[from..to])).is_ok()
+        assert ok
+    }
+}
+
 /// Copies the source from the current byte up to `end`.
 @inline
 priv fn copy_to(mut z: Tokenizer, mut out: str, end: u64) {
     if end > z.at {
-        out.push(z.text[z.at..end])
+        push_slice(z, mut out, z.at, end)
         z.at = end
     }
 }
@@ -186,18 +235,18 @@ priv fn read_name(mut z: Tokenizer, stop_slash: bool, stop_eq: bool) -> str {
         i += 1
     }
     z.at = i
-    if plain { return z.text[start..i].clone() }
+    if plain { return slice_str(z, start, i) }
     let out = ""
     let from = start
     for k in start..i {
         if z.src[k] == 0 {
             error(mut z, .UnexpectedNullCharacter, k)
-            out.push(z.text[from..k])
+            push_slice(z, mut out, from, k)
             out.push("\u{fffd}")
             from = k + 1
         }
     }
-    out.push(z.text[from..i])
+    push_slice(z, mut out, from, i)
     std.text.ascii_lower_str(out)
 }
 
@@ -657,7 +706,7 @@ priv fn read_processing_instruction(mut z: Tokenizer, mut t: Token) {
     }
     let i = start + 1
     while i < z.src.len() && (std.text.is_ascii_alnum(z.src[i]) || z.src[i] == '-' || z.src[i] == '_') { i += 1 }
-    let target = z.text[start + 1..i].clone()
+    let target = slice_str(z, start + 1, i)
     let first = peek(z, 2)
     if start + 1 == z.src.len() || (i == z.src.len() && (first == '_' || std.text.is_ascii_alpha(first))) {
         error(mut z, .EofInProcessingInstruction, z.src.len())
@@ -963,10 +1012,10 @@ priv fn is_noncharacter(c: u32) -> bool {
 }
 
 /// Reports the characters that shouldn't be in any document.
-priv fn check_input(source: str, mut errors: Vec<Error>) {
+priv fn check_input(source: [u8], mut errors: Vec<Error>) {
     let at: u64 = 0
     while at < source.len() {
-        let decoded = std.text.decode_char(source, at)
+        let decoded = std.bytes.decode_utf8_at(source, at) catch { std.Malformed { .. } => break }
         let c: u32 = decoded.c
         if c != 0 && is_control(c) { errors.push(Error { code: .ControlCharacterInInputStream, at }) }
         if is_noncharacter(c) { errors.push(Error { code: .NoncharacterInInputStream, at }) }
