@@ -29,9 +29,25 @@ priv fn show_id(id: Option<str>) -> str {
     if id is .Some(s) { "[$s]" } else { "null" }
 }
 
-/// Joins texts that follow each other, as the tests have them.
+/// The tokens as lines, with texts that follow each other joined as the tests have them.
 priv fn join_texts(tokens: Vec<str>) -> str {
-    std.text.join(tokens, "\n").replace("]\ntext[", "")
+    let lines: Vec<str> = []
+    let after_text = false
+    for token in tokens {
+        let is_text = token.starts_with("text[")
+        if is_text && after_text {
+            let before = lines.pop() ?? ""
+            lines.push("${before[..before.len() - 1]}${token[5..]}")
+        } else {
+            lines.push(token.clone())
+        }
+        after_text = is_text
+    }
+    std.text.join(lines, "\n")
+}
+
+test "only texts are joined" {
+    assert join_texts(["text[a]", "text[b]", "comment[c]", "text[d]"]) == "text[ab]\ncomment[c]\ntext[d]"
 }
 
 /// Undoes the second layer of `\uXXXX` that some tests have. `.None` if half of a pair is on its own, which
@@ -192,12 +208,13 @@ priv fn run_token_tests(file: str) -> (u64, u64) needs { std.sys.Fs, std.sys.Std
             let (tokens, found) = tokens_and_errors(source, state_named(state), last_start_tag)
             let label = "$file, ${item.field("description")?.as_str()?}, $state"
             compare(label, tokens, join_texts(expected), mut failures)
-            // for `<?a a` and the like, test3.test has the column where `<?a` would end
-            let has_wrong_column = file == "test3.test" && source.starts_with("<?") && source.len() > 3
-                && found.starts_with("eof-in-processing-instruction")
-            if !has_wrong_column {
-                compare("$label, errors", found, std.text.join(errors, " "), mut failures)
-            }
+            let want = std.text.join(errors, " ")
+            // For `<?a a` and the like, test3.test has the column where `<?a` ends, and not where the source does.
+            // html5_tests.blood has a test of that place.
+            let wrong_column = file == "test3.test" && source.starts_with("<?") && source.len() > 3
+                && want == "eof-in-processing-instruction@1:4"
+            if wrong_column { want = "eof-in-processing-instruction@${place(source, source.len())}" }
+            compare("$label, errors", found, want, mut failures)
             ran += 1
         }
     }

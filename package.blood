@@ -1,6 +1,6 @@
 Package {
     name: "html5"
-    version: "0.1.0"
+    version: "0.1.1"
     test_caps: [.Fs, .Stdio]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

@@ -30,7 +30,7 @@ priv fn write_tree(d: Document, top: u32, with_top: bool, mut out: str) {
         if node != top || with_top { write_end(d, node, mut out) }
         if node == top { break }
         child = d.nodes[node.to_u64()].next
-        node = outside(d, node)
+        node = outside(d, node, top)
     }
 }
 
@@ -41,9 +41,11 @@ priv fn first_inside(d: Document, node: u32) -> u32 {
     d.nodes[node.to_u64()].first
 }
 
-/// The parent, or the template that the node is in the contents of.
-priv fn outside(d: Document, node: u32) -> u32 {
+/// The parent, or the template that the node is in the contents of. It's the contents themselves if those are
+/// `top`, the node that is being written.
+priv fn outside(d: Document, node: u32, top: u32) -> u32 {
     let parent = d.nodes[node.to_u64()].parent
+    if parent == top { return top }
     if d.host(parent) is .Some(template) { template } else { parent }
 }
 
@@ -71,7 +73,7 @@ priv fn write_start(d: Document, node: u32, mut out: str) {
             out.push(d.name(node))
             for a in d.attrs(node) {
                 out.push(" ")
-                push_attr_name(a, mut out)
+                out.push(a.full_name())
                 out.push("=\"")
                 push_escaped(a.value, true, mut out)
                 out.push("\"")
@@ -98,17 +100,6 @@ priv fn write_end(d: Document, node: u32, mut out: str) {
         out.push(d.name(node))
         out.push(">")
     }
-}
-
-/// Writes the name with its namespace's prefix.
-priv fn push_attr_name(a: Attr, mut out: str) {
-    match a.ns {
-        .None => {}
-        .Xlink => out.push("xlink:")
-        .Xml => out.push("xml:")
-        .Xmlns => { if a.name != "xmlns" { out.push("xmlns:") } }
-    }
-    out.push(a.name)
 }
 
 /// The bytes to escape. 0xC2 is the first of the two bytes of a no-break space.

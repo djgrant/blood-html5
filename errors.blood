@@ -77,6 +77,8 @@ pub enum Code {
     UnexpectedEndTag
     /// There is text where none is allowed, such as between the rows of a table.
     UnexpectedText
+    /// An `xmlns` attribute in SVG or MathML has another namespace than the element has.
+    UnexpectedNamespace
     /// The document ends before an element that needs an end tag is closed.
     UnclosedElement
 }
@@ -142,23 +144,15 @@ pub fn Code.name(code: Code) -> str {
         .UnexpectedStartTag => "unexpected-start-tag"
         .UnexpectedEndTag => "unexpected-end-tag"
         .UnexpectedText => "unexpected-text"
+        .UnexpectedNamespace => "unexpected-namespace"
         .UnclosedElement => "unclosed-element"
     }
 }
 
 /// The errors of both stages, in the order of the source.
-priv fn merge_errors(a: Vec<Error>, b: Vec<Error>) -> Vec<Error> {
-    let out: Vec<Error> = Vec.with_capacity(a.len() + b.len())
-    let i: u64 = 0
-    let j: u64 = 0
-    while i < a.len() || j < b.len() {
-        if j == b.len() || (i < a.len() && a[i].at <= b[j].at) {
-            out.push(a[i])
-            i += 1
-        } else {
-            out.push(b[j])
-            j += 1
-        }
-    }
-    out
+priv fn in_source_order(move a: Vec<Error>, b: Vec<Error>) -> Vec<Error> {
+    // each stage also sees some errors late, such as text in a table once the text has ended
+    for e in b { a.push(e) }
+    a.sort_by { x, y => x.at.cmp(y.at) }
+    a
 }

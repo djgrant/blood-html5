@@ -14,7 +14,7 @@ fn Builder.accept(mut b: Builder, mut t: Token) {
         .Doctype => b.accept_doctype(t)
         .Text => {
             if skip_newline && t.text.starts_with("\n") { t.text = t.text[1..].clone() }
-            b.accept_text(mut t)
+            if !t.text.is_empty() { b.accept_text(mut t) }
         }
         _ => b.apply(mut t)
     }
@@ -33,17 +33,24 @@ fn Builder.apply(mut b: Builder, mut t: Token) {
 
 /// Applies the rules to text. Many modes treat whitespace on its own, so text is cut up for them.
 fn Builder.accept_text(mut b: Builder, mut t: Token) {
-    while !t.text.is_empty() {
-        let end = if b.splits_text() { run_length(t.text) } else { t.text.len() }
-        if end == t.text.len() {
-            b.blank = is_blank(t.text)
-            return b.apply(mut t)
-        }
-        let rest = t.text[end..].clone()
-        t.text = t.text[..end].clone()
+    if !b.splits_text() {
         b.blank = is_blank(t.text)
+        return b.apply(mut t)
+    }
+    let text = std.mem.take(mut t.text)
+    let start = t.at
+    let from: u64 = 0
+    while from < text.len() {
+        // a run can change the mode, and then the rest may stay together
+        let end = if b.splits_text() { from + run_length(text[from..]) } else { text.len() }
+        t.text = text[from..end].clone()
+        b.blank = is_blank(t.text)
+        if b.report {
+            t.at = start
+            t.at = t.source_of(from)
+        }
         b.apply(mut t)
-        t.text = rest
+        from = end
     }
 }
 
@@ -752,6 +759,10 @@ fn Builder.in_table_text(mut b: Builder, mut t: Token) -> Next {
     match t.kind {
         .Null => return b.ignore(t)
         .Text => {
+            if b.report && b.table_text_at.is_none() && !b.blank {
+                let blank = if is_space(t.text.byte(0)) { run_length(t.text) } else { 0 }
+                b.table_text_at = .Some(t.source_of(blank))
+            }
             b.table_text.push(t.text)
             return .Done
         }
@@ -764,10 +775,11 @@ fn Builder.in_table_text(mut b: Builder, mut t: Token) -> Next {
 /// Inserts the text that was found in a table, before the table unless it's only whitespace.
 fn Builder.flush_table_text(mut b: Builder, t: Token) {
     let text = std.mem.take(mut b.table_text)
+    let at = std.mem.replace(mut b.table_text_at, .None)
     b.mode = b.original_mode
     if text.is_empty() { return }
     if is_blank(text) { return b.insert_characters(text) }
-    b.error(.UnexpectedText, t)
+    b.error_at(.UnexpectedText, at ?? t.at)
     b.foster_parenting = true
     b.body_text(text)
     b.foster_parenting = false
@@ -1059,6 +1071,8 @@ fn Builder.end_in_foreign(mut b: Builder, mut t: Token) -> Next {
     .Done
 }
 
+priv const XLINK_URI: str = "http://www.w3.org/1999/xlink"
+
 /// Inserts an SVG or MathML element, with the spelling that its names have there.
 fn Builder.insert_foreign(mut b: Builder, mut t: Token, ns: Ns) {
     if ns == .Svg && svg_element(t.name) is .Some(name) { t.name = name }
@@ -1082,6 +1096,9 @@ fn Builder.insert_foreign(mut b: Builder, mut t: Token, ns: Ns) {
         if prefix != .None {
             a.ns = prefix
             a.name = local
+        }
+        if prefix is .Xmlns && a.value != (if a.name == "xlink" { XLINK_URI } else { ns.uri() }) {
+            b.error_at(.UnexpectedNamespace, t.at)
         }
     }
     let _ = b.insert(mut t, ns)

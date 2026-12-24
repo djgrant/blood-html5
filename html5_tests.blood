@@ -66,6 +66,101 @@ test "errors are in the order of the source" {
     assert std.text.join(found, ", ") == "0 missing-doctype, 10 duplicate-attribute, 13 unexpected-end-tag, 23 unknown-named-character-reference"
 }
 
+/// The errors of a document that starts with a doctype, with places that count from after it.
+priv fn errors_in(source: str) -> str {
+    let doctype = "<!DOCTYPE html>"
+    let d = parse_with("$doctype$source", Options { errors: true })
+    std.text.join(["${e.at - doctype.len()} ${e.code.name()}" for e in d.errors], ", ")
+}
+
+test "errors are where the source has them" {
+    // the tokenizer sees unusual characters before all else
+    assert errors_in("<p a a>\u{1}") == "6 duplicate-attribute, 7 control-character-in-input-stream"
+    // the rules see each word on its own here
+    assert errors_in("<frameset> x y</frameset>") == "11 unexpected-text, 13 unexpected-text"
+    assert errors_in("<frameset>&#32;x\r\n\r\ny</frameset>") == "15 unexpected-text, 20 unexpected-text"
+    // text in a table is only dealt with once it has ended
+    assert errors_in("<table>x</table>") == "7 unexpected-text"
+    assert errors_in("<table>&#32; x&amp;y</table>") == "13 unexpected-text"
+    assert errors_in("<table> \u{e9}</table>") == "8 unexpected-text"
+    assert errors_in("<?a a") == "5 eof-in-processing-instruction"
+    assert errors_in("<p a a") == "6 duplicate-attribute, 6 eof-in-tag"
+}
+
+test "a namespace that an element doesn't have is an error" {
+    assert errors_in("<svg xmlns='bad'/>") == "0 unexpected-namespace"
+    assert errors_in("<math xmlns:xlink='bad'/>") == "0 unexpected-namespace"
+    assert errors_in("<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink'/>").is_empty()
+    assert errors_in("<math xmlns='http://www.w3.org/1998/Math/MathML'/>").is_empty()
+    // html elements have no namespaces to declare
+    assert errors_in("<p xmlns='bad'>").is_empty()
+}
+
+test "attributes in SVG keep their prefix" {
+    let source = "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" xml:lang=\"en\"><use xlink:href=\"#a\" href=\"#b\"></use></svg>"
+    let d = parse_fragment(source, Context {}, Options {})
+    assert d.inner_html(0) == source
+    let use = found(d.first_child(found(d.first_child(0))))
+    assert d.attr(use, "href") == .Some("#b")
+    assert std.text.join([a.full_name() for a in d.attrs(use)], " ") == "xlink:href href"
+}
+
+test "a processing instruction keeps U+0000" {
+    let d = parse_fragment("<?a x\u{0}y?>", Context {}, Options { errors: true })
+    assert d.text(found(d.first_child(0))) == "x\u{0}y"
+    assert d.errors.is_empty()
+}
+
+test "the first of the attributes with the same name is kept" {
+    // short and long lists are searched in different ways
+    for more in ["", " c d e f g h i j"] {
+        let d = parse_fragment("<p b=1 a=2 B=3$more a=4 b=5>", Context {}, Options {})
+        let p = found(d.first_child(0))
+        assert std.text.join([a.name.clone() for a in d.attrs(p)], " ") == "b a$more"
+        assert d.attr(p, "b") == .Some("1") && d.attr(p, "a") == .Some("2")
+    }
+    let d = parse("<html a=1><body b=1><html a=2 c=3><body b=2 d=4><html c=5>")
+    assert d.outer_html(0) == "<html a=\"1\" c=\"3\"><head></head><body b=\"1\" d=\"4\"></body></html>"
+}
+
+test "only three of the same formatting elements are opened again" {
+    // the order of attributes doesn't matter, but their values do
+    let same = parse_fragment("<p><b x=1 y=2><b y=2 x=1><b x=1 y=2><b x=1 y=2></p>-", Context {}, Options {})
+    assert same.inner_html(0).ends_with("</p><b y=\"2\" x=\"1\"><b x=\"1\" y=\"2\"><b x=\"1\" y=\"2\">-</b></b></b>")
+    let other = parse_fragment("<p><b x=1 y=2><b y=1 x=2><b x=1 y=2><b x=1 y=2></p>-", Context {}, Options {})
+    assert other.inner_html(0).ends_with("-</b></b></b></b>")
+}
+
+test "every node can be written, also one that is a template's contents" {
+    let d = parse("<template>x<template><p>y</template></template>")
+    let outer = found(d.contents(found(d.first_child(found(d.first_child(found(d.first_child(0))))))))
+    assert d.inner_html(outer) == "x<template><p>y</p></template>"
+    assert d.outer_html(outer) == d.inner_html(outer)
+    verify.property(seed: 5, trials: 2000) { mut t =>
+        let d = parse(draw_source(mut t))
+        // this traps if it leaves the node
+        for node in 0..d.count() { let _ = d.outer_html(node) }
+        true
+    }
+}
+
+test "`following` goes through the tree in order" {
+    assert names_in(parse("<title>a</title><p>b<b>c</b></p><template>d</template><i>e</i>"))
+        == "<html><head><title>a<body><p>b<b>c<template><i>e"
+    // the `<body>` with the link in it is taken out again
+    assert names_in(parse("<a href=x><frameset>")) == "<html><head><frameset>"
+}
+
+priv fn names_in(d: Document) -> str {
+    let names = ""
+    let next: Option<u32> = .Some(d.root())
+    while next is .Some(node) {
+        names.push(if d.is_element(node) { "<${d.name(node)}>" } else { d.text(node).to_owned() })
+        next = d.following(node)
+    }
+    names
+}
+
 test "text is escaped where it has to be" {
     let source = "<p title='&quot;&amp;<&nbsp;'>&lt;&amp;&gt;\"&nbsp;\u{c2}</p><style>a>b&amp;</style>"
     assert parse_fragment(source, Context {}, Options {}).inner_html(0)
@@ -187,11 +282,42 @@ test "escaped text comes back as it was" {
     }
 }
 
+/// Fails if the parser takes long. The limit is far above what the sources below need, also on a busy machine,
+/// and far below what they take if the work grows with the square of their size.
+priv fn parse_soon(source: str, options: Options) -> Document needs { std.sys.Clock, std.test.Asserts } {
+    let timer = std.time.Timer.start()
+    let d = parse_with(source, options)
+    let ms = timer.elapsed_ms()
+    assert ms < 5000
+    d
+}
+
 test "deep nesting needs no deep stack, and little time" {
-    for tag in ["<div>", "<b>", "<svg>", "<table><td>", "<template>", "<b><p>"] {
-        let source = tag.repeat(20000)
-        let d = parse(source)
-        assert d.count() >= 20000
-        assert d.outer_html(0).len() > source.len()
+    provide { std.sys.Host } {
+        for tag in ["<div>", "<b>", "<svg>", "<table><td>", "<template>", "<b><p>"] {
+            let source = tag.repeat(20000)
+            let d = parse_soon(source, Options {})
+            assert d.count() >= 20000
+            assert d.outer_html(0).len() > source.len()
+        }
+    }
+}
+
+test "long tags and text in many pieces need little time" {
+    provide { std.sys.Host } {
+        let names = ""
+        let bodies = ""
+        for i in 0..100000 {
+            names.push(" a$i")
+            bodies.push("<body a$i>")
+        }
+        assert parse_soon("<div$names>", Options {}).count() == 5
+        assert parse_soon("<b$names><b$names>", Options {}).count() == 6
+        let d = parse_soon(bodies, Options {})
+        assert d.attrs(found(d.last_child(found(d.first_child(0))))).len() == 100000
+        assert parse_soon("<frameset>${"x ".repeat(400000)}", Options {}).count() == 5
+        let marked = parse_soon("<frameset>${"x\r\n".repeat(100000)}", Options { errors: true })
+        // one for each word, and for the missing doctype and end tag
+        assert marked.errors.len() == 100002
     }
 }

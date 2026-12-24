@@ -62,7 +62,7 @@ priv fn run(source: str, start: u64, options: Options, state: State, mut builder
         }
         if token.kind is .Eof { break }
     }
-    builder.document.errors = merge_errors(tokenizer.errors, builder.errors)
+    builder.document.errors = in_source_order(std.mem.take(mut tokenizer.errors), builder.errors)
 }
 
 /// How the tokenizer reads the content of an element.

@@ -8,6 +8,14 @@ pub enum Ns {
     MathMl
 }
 
+pub fn Ns.uri(ns: Ns) -> str {
+    match ns {
+        .Html => "http://www.w3.org/1999/xhtml"
+        .Svg => "http://www.w3.org/2000/svg"
+        .MathMl => "http://www.w3.org/1998/Math/MathML"
+    }
+}
+
 @derive(Copy, Eq, Show)
 pub enum NodeKind {
     Document
@@ -108,6 +116,19 @@ pub fn Document.last_child(d: Document, node: u32) -> Option<u32> { some_node(d.
 pub fn Document.previous(d: Document, node: u32) -> Option<u32> { some_node(d.nodes[node.to_u64()].previous) }
 
 pub fn Document.next(d: Document, node: u32) -> Option<u32> { some_node(d.nodes[node.to_u64()].next) }
+
+/// The node after this one in the order of the document: its first child, or else the next node that isn't in it.
+/// It doesn't go into or out of the contents of a `<template>`.
+pub fn Document.following(d: Document, node: u32) -> Option<u32> {
+    let first = d.first_child(node)
+    if first.is_some() { return first }
+    let around = node
+    loop {
+        let next = d.next(around)
+        if next.is_some() { return next }
+        around = d.parent(around)?
+    }
+}
 
 /// The contents of a `<template>`, which is a `.Fragment`. They aren't its children.
 pub fn Document.contents(d: Document, node: u32) -> Option<u32> {

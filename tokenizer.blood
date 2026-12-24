@@ -26,7 +26,7 @@ pub struct Tokenizer {
     pub state: State
     /// Whether the current element is in SVG or MathML, where `<![CDATA[` starts text.
     pub in_foreign: bool
-    /// The errors so far, if the options ask for them.
+    /// The errors so far, if the options ask for them. They aren't in the order of the source.
     pub errors: Vec<Error>
     /// The name of the last start tag. Its end tag is the only one that ends raw text.
     pub last_start_tag: str
@@ -35,6 +35,8 @@ pub struct Tokenizer {
     priv at: u64
     priv report: bool
     priv processing_instructions: bool
+    /// Where the name of each attribute of the tag ends, if errors are reported.
+    priv name_ends: Vec<u64>
 }
 
 pub fn Tokenizer.new(source: str, options: Options) -> Tokenizer from source {
@@ -48,6 +50,7 @@ pub fn Tokenizer.new(source: str, options: Options) -> Tokenizer from source {
         at: 0
         report: options.errors
         processing_instructions: options.processing_instructions
+        name_ends: []
     }
     if options.errors { check_input(source, mut z.errors) }
     z
@@ -189,8 +192,14 @@ priv fn read_data(mut z: Tokenizer, mut t: Token) {
         copy_to(mut z, mut t.text, TEXT_STOPS.find_first(z.src, z.at) ?? z.src.len())
         if at_end(z) { break }
         match z.src[z.at] {
-            '&' => read_reference(mut z, mut t.text, false)
-            '\r' => read_return(mut z, mut t.text)
+            '&' => {
+                read_reference(mut z, mut t.text, false)
+                mark(z, mut t)
+            }
+            '\r' => {
+                read_return(mut z, mut t.text)
+                mark(z, mut t)
+            }
             0 => {
                 if !t.text.is_empty() { break }
                 error(mut z, .UnexpectedNullCharacter, z.at)
@@ -210,6 +219,12 @@ priv fn read_data(mut z: Tokenizer, mut t: Token) {
         }
     }
     if !t.text.is_empty() { t.kind = .Text }
+}
+
+/// Notes where the text goes on in the source.
+@inline
+priv fn mark(z: Tokenizer, mut t: Token) {
+    if z.report { t.marks.push(Mark { text: t.text.len(), source: z.at }) }
 }
 
 /// Whether the `<` that the tokenizer is at starts a tag or the like, and isn't just text.
@@ -388,9 +403,11 @@ priv fn read_cdata(mut z: Tokenizer, mut t: Token) {
 priv fn read_tag(mut z: Tokenizer, mut t: Token, kind: Kind) {
     t.name = read_name(mut z) { c => is_space(c) || c == '/' || c == '>' }
     let has_attrs = false
+    z.name_ends.clear()
     loop {
         skip_space(mut z)
         if at_end(z) {
+            drop_duplicates(mut z, mut t)
             error(mut z, .EofInTag, z.at)
             return
         }
@@ -411,6 +428,7 @@ priv fn read_tag(mut z: Tokenizer, mut t: Token, kind: Kind) {
             }
         }
     }
+    drop_duplicates(mut z, mut t)
     if kind is .EndTag {
         if has_attrs { error(mut z, .EndTagWithAttributes, z.at) }
         if t.self_closing { error(mut z, .EndTagWithTrailingSolidus, z.at) }
@@ -436,13 +454,17 @@ priv fn read_attr(mut z: Tokenizer, mut t: Token) {
             if z.src[i] is '"' | '\'' | '<' { error(mut z, .UnexpectedCharacterInAttributeName, i) }
         }
     }
-    let is_new = true
-    for a in t.attrs {
-        if a.name == name { is_new = false }
-    }
-    if !is_new { error(mut z, .DuplicateAttribute, z.at) }
+    if z.report { z.name_ends.push(z.at) }
     let value = read_attr_value(mut z)
-    if is_new { t.attrs.push(Attr { name, value }) }
+    t.attrs.push(Attr { name, value })
+}
+
+/// Leaves out the attributes of a tag that it already has.
+priv fn drop_duplicates(mut z: Tokenizer, mut t: Token) {
+    let repeated = drop_repeated(mut t.attrs)
+    if z.report {
+        for i in repeated { error(mut z, .DuplicateAttribute, z.name_ends[i]) }
+    }
 }
 
 /// Reads `= value`, if an attribute has one.
@@ -612,7 +634,13 @@ priv fn read_processing_instruction(mut z: Tokenizer, mut t: Token) {
     }
     z.at = i
     skip_space(mut z)
-    read_until(mut z, mut t.text, '>', '>')
+    loop {
+        read_until(mut z, mut t.text, '>', 0)
+        if at_end(z) || z.src[z.at] == '>' { break }
+        // unlike elsewhere, a U+0000 stays as it is here
+        t.text.push("\u{0}")
+        z.at += 1
+    }
     if at_end(z) {
         error(mut z, .EofInProcessingInstruction, z.at)
         return

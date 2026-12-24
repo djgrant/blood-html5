@@ -30,6 +30,23 @@ pub struct Attr {
     pub ns: AttrNs = .None
 }
 
+/// The name with its namespace's prefix, such as `xlink:href`.
+pub fn Attr.full_name(a: Attr) -> str {
+    match a.ns {
+        .None => a.name.clone()
+        .Xlink => "xlink:${a.name}"
+        .Xml => "xml:${a.name}"
+        .Xmlns => if a.name == "xmlns" { "xmlns" } else { "xmlns:${a.name}" }
+    }
+}
+
+/// A byte of a token's text and the byte of the source that it comes from.
+@derive(Copy)
+struct Mark {
+    text: u64
+    source: u64
+}
+
 /// A piece of the source. The tokenizer fills in the same one again and again.
 pub struct Token {
     pub kind: Kind
@@ -46,6 +63,9 @@ pub struct Token {
     pub system_id: Option<str>
     /// Whether a doctype is so broken that the document is in quirks mode.
     pub force_quirks: bool
+    /// Where the text goes on after a part that is longer or shorter in the source, such as `&amp;`. It's only
+    /// filled in for text in the state `.Data`, and if errors are reported.
+    marks: Vec<Mark>
 }
 
 pub fn Token.new() -> Token {
@@ -60,6 +80,7 @@ pub fn Token.new() -> Token {
         public_id: .None
         system_id: .None
         force_quirks: false
+        marks: []
     }
 }
 
@@ -74,6 +95,7 @@ priv fn reset(mut t: Token, at: u64) {
     t.public_id = .None
     t.system_id = .None
     t.force_quirks = false
+    t.marks.clear()
 }
 
 /// The value of an attribute without a namespace.
@@ -82,4 +104,75 @@ pub fn Token.attr(t: Token, name: str) -> Option<str> {
         if a.ns == .None && a.name == name { return .Some(a.value.clone()) }
     }
     .None
+}
+
+/// The byte of the source that the byte `i` of the text comes from.
+fn Token.source_of(t: Token, i: u64) -> u64 {
+    // the marks before `low` are at or before `i`, and those from `high` on are after it
+    let low: u64 = 0
+    let high = t.marks.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if t.marks[middle].text <= i { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { return t.at + i }
+    let mark = t.marks[low - 1]
+    mark.source + (i - mark.text)
+}
+
+/// Removes the attributes whose name an earlier one has. The answer is where they were in the list.
+fn drop_repeated(mut attrs: Vec<Attr>) -> Vec<u64> {
+    let repeated: Vec<u64> = []
+    if attrs.len() <= 8 {
+        for i in 0..attrs.len() {
+            for k in 0..i {
+                if attrs[k].name == attrs[i].name {
+                    repeated.push(i)
+                    break
+                }
+            }
+        }
+    } else {
+        // a source can have a tag with a great many attributes, so don't compare each with all of the others
+        let order = name_order(attrs)
+        for k in 1..order.len() {
+            if attrs[order[k]].name == attrs[order[k - 1]].name { repeated.push(order[k]) }
+        }
+        repeated.sort()
+    }
+    if repeated.is_empty() { return repeated }
+    let all = std.mem.take(mut attrs)
+    let next: u64 = 0
+    for i in 0..all.len() {
+        if next < repeated.len() && repeated[next] == i {
+            next += 1
+        } else {
+            attrs.push(Attr { name: std.mem.take(mut all[i].name), value: std.mem.take(mut all[i].value), ns: all[i].ns })
+        }
+    }
+    repeated
+}
+
+/// The indices of the attributes in the order of their names. Those with the same name stay in order.
+priv fn name_order(attrs: [Attr]) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..attrs.len()]
+    order.sort_by { a, b => attrs[a].name.cmp(attrs[b].name) }
+    order
+}
+
+/// Whether two elements have the same attributes, in any order. No name may be repeated.
+fn same_attrs(a: [Attr], b: [Attr]) -> bool {
+    if a.len() != b.len() { return false }
+    let in_order = for i in 0..a.len() {
+        if a[i] != b[i] { break false }
+    } else {
+        true
+    }
+    if in_order || a.len() == 1 { return in_order }
+    let order_a = name_order(a)
+    let order_b = name_order(b)
+    for i in 0..a.len() {
+        if a[order_a[i]] != b[order_b[i]] { return false }
+    }
+    true
 }
