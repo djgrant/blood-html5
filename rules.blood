@@ -305,7 +305,7 @@ fn Builder.after_head(mut b: Builder, mut t: Token) -> Next {
     if is_head_start(t) {
         b.unexpected(t)
         let head = b.head ?? 0
-        b.open.push(Open { node: head, ns: .Html, tag: .Head, takes_html: false })
+        b.push(Open { node: head, ns: .Html, tag: .Head, takes_html: false })
         let next = b.in_head(mut t)
         b.remove_open(head)
         return next
@@ -345,6 +345,7 @@ fn Builder.body_text(mut b: Builder, text: str) {
 
 /// It's an error if the body ends while elements are open that need an end tag.
 fn Builder.check_all_closed(mut b: Builder, t: Token) {
+    if !b.report { return }
     for o in b.open {
         let may_be_open = o.ns == .Html
             && (is_implied(o.tag) || o.tag is .Tbody | .Td | .Tfoot | .Th | .Thead | .Tr | .Body | .Html)

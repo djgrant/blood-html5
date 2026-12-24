@@ -111,27 +111,28 @@ priv fn push_attr_name(a: Attr, mut out: str) {
     out.push(a.name)
 }
 
+/// The bytes to escape. 0xC2 is the first of the two bytes of a no-break space.
+priv const ESCAPED: std.bytes.ByteSet = std.bytes.ByteSet.of(b"&<>\"\xC2")
+
 priv fn push_escaped(text: view str, in_attr: bool, mut out: str) {
     let bytes: [u8] = text
+    // `text` up to `from` is written
     let from: u64 = 0
     let i: u64 = 0
-    while i < bytes.len() {
-        let escaped = match bytes[i] {
+    while ESCAPED.find_first(bytes, i) is .Some(at) {
+        let escaped = match bytes[at] {
             '&' => "&amp;"
             '<' => "&lt;"
             '>' => "&gt;"
-            '"' if in_attr => "&quot;"
-            0xC2 if i + 1 < bytes.len() && bytes[i + 1] == 0xA0 => "&nbsp;"
-            _ => ""
+            '"' => if in_attr { "&quot;" } else { "\"" }
+            _ => if bytes[at + 1] == 0xA0 { "&nbsp;" } else { "" }
         }
-        if escaped.is_empty() {
-            i += 1
-            continue
+        i = at + if bytes[at] == 0xC2 { 2 } else { 1 }
+        if !escaped.is_empty() {
+            out.push(text[from..at])
+            out.push(escaped)
+            from = i
         }
-        out.push(text[from..i])
-        out.push(escaped)
-        i += if bytes[i] == 0xC2 { 2 } else { 1 }
-        from = i
     }
     out.push(text[from..])
 }

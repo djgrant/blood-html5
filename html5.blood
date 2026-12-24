@@ -2,6 +2,7 @@
 namespace html5
 
 /// How to parse.
+@derive(Copy)
 pub struct Options {
     /// Whether scripts would run. If they do, `<noscript>` contains text and not elements.
     pub scripting: bool = true

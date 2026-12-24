@@ -45,6 +45,11 @@ struct Open {
     tag: Tag
     /// Whether html in this SVG or MathML element is parsed as html.
     takes_html: bool
+    /// What `Builder.has_tag` says while this is the current element. The rules ask so often that looking
+    /// through the elements each time is slow if many are open.
+    has_p: bool = false
+    has_select: bool = false
+    in_template: bool = false
 }
 
 /// An entry in the list of active formatting elements: an element such as `<b>`, or a marker, which has the
@@ -192,15 +197,26 @@ fn Open.is(o: Open, tag: Tag) -> bool { o.tag == tag && o.ns == .Html }
 
 fn Builder.current_is(b: Builder, tag: Tag) -> bool { b.current().is(tag) }
 
+fn Builder.push(mut b: Builder, o: Open) {
+    b.open.push(o)
+    b.update_scopes(b.open.len() - 1)
+}
+
 fn Builder.pop(mut b: Builder) { let _ = b.open.try_pop() }
 
-/// Whether a `<template>` is open.
-fn Builder.in_template(b: Builder) -> bool {
-    for o in b.open {
-        if o.is(.Template) { return true }
+/// Sets what the elements from `i` up say about scopes. This is needed after changes below the last element.
+fn Builder.update_scopes(mut b: Builder, i: u64) {
+    for k in i..b.open.len() {
+        let o = b.open[k]
+        let below = if k > 0 { b.open[k - 1] } else { Open { node: NONE, ns: .Html, tag: .Other, takes_html: false } }
+        b.open[k].has_p = o.is(.P) || (below.has_p && !ends_scope(o, .Button))
+        b.open[k].has_select = o.is(.Select) || (below.has_select && !ends_scope(o, .Default))
+        b.open[k].in_template = o.is(.Template) || below.in_template
     }
-    false
 }
+
+/// Whether a `<template>` is open.
+fn Builder.in_template(b: Builder) -> bool { !b.open.is_empty() && b.current().in_template }
 
 /// Where in the stack the node is.
 fn Builder.open_index(b: Builder, node: u32) -> Option<u64> {
@@ -213,7 +229,10 @@ fn Builder.open_index(b: Builder, node: u32) -> Option<u64> {
 }
 
 fn Builder.remove_open(mut b: Builder, node: u32) {
-    if b.open_index(node) is .Some(i) { let _ = b.open.try_remove(i) }
+    if b.open_index(node) is .Some(i) {
+        let _ = b.open.try_remove(i)
+        b.update_scopes(i)
+    }
 }
 
 /// Whether an element that `is_wanted` is open and nothing between hides it.
@@ -228,6 +247,8 @@ fn Builder.has(b: Builder, scope: Scope, is_wanted: Open -> bool) -> bool {
 }
 
 fn Builder.has_tag(b: Builder, scope: Scope, tag: Tag) -> bool {
+    if scope == .Button && tag == .P { return b.current().has_p }
+    if scope == .Default && tag == .Select { return b.current().has_select }
     b.has(scope) { o => o.is(tag) }
 }
 
@@ -416,7 +437,7 @@ fn Builder.new_element(mut b: Builder, move name: str, tag: Tag, ns: Ns, move at
         b.document.nodes[contents.to_u64()].other = node
         b.document.nodes[node.to_u64()].other = contents
     }
-    b.open.push(Open { node, ns, tag, takes_html: takes })
+    b.push(Open { node, ns, tag, takes_html: takes })
     node
 }
 
@@ -538,7 +559,7 @@ fn Builder.reopen_formatting(mut b: Builder) {
         let place = b.place_in(b.current())
         let copy = b.copy_element(b.formatting[i].node)
         insert_node(mut b.document, copy.node, place.parent, place.before)
-        b.open.push(copy)
+        b.push(copy)
         b.formatting[i].node = copy.node
         i += 1
     }
@@ -618,6 +639,7 @@ fn Builder.adopt(mut b: Builder, t: Token, subject: Tag) {
         insert_at(mut b.formatting, bookmark, Formatting { node: copy.node, tag: subject })
         b.remove_open(element)
         if b.open_index(block) is .Some(k) { insert_at(mut b.open, k + 1, copy) }
+        b.update_scopes(position)
     }
 }
 

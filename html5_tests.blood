@@ -1,0 +1,197 @@
+namespace html5
+
+/// The node, which a test expects to be there. Using it traps if it isn't.
+priv fn found(node: Option<u32>) -> u32 { node ?? NONE }
+
+test "a document has what the source leaves out" {
+    let d = parse("<!DOCTYPE html><p class=a>Hi <b>there")
+    assert d.outer_html(d.root()) == "<!DOCTYPE html><html><head></head><body><p class=\"a\">Hi <b>there</b></p></body></html>"
+    assert d.quirks == .No
+}
+
+test "a fragment is parsed as the content of its element" {
+    let cells = "<td>1<td>2"
+    assert parse_fragment(cells, Context { name: "tr" }, Options {}).inner_html(0) == "<td>1</td><td>2</td>"
+    assert parse_fragment(cells, Context {}, Options {}).inner_html(0) == "12"
+    assert parse_fragment("<p>1", Context { name: "textarea" }, Options {}).inner_html(0) == "&lt;p&gt;1"
+}
+
+test "nodes have names, attributes and neighbours" {
+    let d = parse_fragment("<p id=a>x</p><!--c--><svg viewbox='0 0 1 1'/>", Context {}, Options {})
+    let p = found(d.first_child(d.root()))
+    assert d.tag(p) == .P && d.name(p) == "p"
+    assert d.attr(p, "id") == .Some("a") && d.attr(p, "class").is_none()
+    assert d.text(found(d.first_child(p))) == "x"
+    let comment = found(d.next(p))
+    assert d.kind(comment) == .Comment && d.previous(comment) == .Some(p)
+    let svg = found(d.last_child(d.root()))
+    assert d.ns(svg) == .Svg && d.attr(svg, "viewBox") == .Some("0 0 1 1")
+    assert d.parent(svg) == .Some(d.root()) && d.parent(d.root()).is_none()
+}
+
+test "the contents of a template are apart from its children" {
+    let d = parse_fragment("<template><td>1</template>", Context {}, Options {})
+    let template = found(d.first_child(d.root()))
+    let contents = found(d.contents(template))
+    assert d.first_child(template).is_none()
+    assert d.name(found(d.first_child(contents))) == "td"
+    assert d.host(contents) == .Some(template)
+    assert d.inner_html(d.root()) == "<template><td>1</td></template>"
+}
+
+test "a byte order mark starts a document but is text in a fragment" {
+    assert parse("\u{feff}<p>").outer_html(0) == "<html><head></head><body><p></p></body></html>"
+    assert parse_fragment("\u{feff}", Context {}, Options {}).inner_html(0) == "\u{feff}"
+}
+
+test "options" {
+    let noscript = "<!DOCTYPE html><body><noscript><p>1</noscript>"
+    let with = parse(noscript)
+    let without = parse_with(noscript, Options { scripting: false })
+    assert with.outer_html(0) == "<!DOCTYPE html><html><head></head><body><noscript><p>1</noscript></body></html>"
+    assert without.outer_html(0) == "<!DOCTYPE html><html><head></head><body><noscript><p>1</p></noscript></body></html>"
+
+    let pi = "<?a b?>"
+    assert parse_fragment(pi, Context {}, Options {}).inner_html(0) == "<?a b?>"
+    assert parse_fragment(pi, Context {}, Options { processing_instructions: false }).inner_html(0) == "<!--?a b?-->"
+
+    assert parse("<p>").quirks == .Yes
+    assert parse_with("<p>", Options { iframe_srcdoc: true }).quirks == .No
+}
+
+test "errors are in the order of the source" {
+    assert parse("<p></b>").errors.is_empty()
+    let d = parse_with("<p id=1 id=2></b>&bogus;", Options { errors: true })
+    let found: Vec<str> = ["${e.at} ${e.code.name()}" for e in d.errors]
+    assert std.text.join(found, ", ") == "0 missing-doctype, 10 duplicate-attribute, 13 unexpected-end-tag, 23 unknown-named-character-reference"
+}
+
+test "text is escaped where it has to be" {
+    let source = "<p title='&quot;&amp;<&nbsp;'>&lt;&amp;&gt;\"&nbsp;\u{c2}</p><style>a>b&amp;</style>"
+    assert parse_fragment(source, Context {}, Options {}).inner_html(0)
+        == "<p title=\"&quot;&amp;&lt;&nbsp;\">&lt;&amp;&gt;\"&nbsp;\u{c2}</p><style>a>b&amp;</style>"
+}
+
+// Markup that together reaches every insertion mode
+priv const PIECES: [str; 72] = [
+    "<a>", "</a>", "<b>", "</b>", "<b id=x>", "<i>", "</i>", "<nobr>", "</nobr>", "<font color=red>", "<p>", "</p>",
+    "<div>", "</div>", "<li>", "</li>", "<ul>", "</ul>", "<dd>", "<h1>", "</h2>", "<button>", "</button>",
+    "<form>", "</form>", "<table>", "</table>", "<caption>", "</caption>", "<colgroup>", "<col>", "<tbody>",
+    "</tbody>", "<tr>", "</tr>", "<td>", "</td>", "<template>", "</template>", "<select>", "</select>", "<option>",
+    "<optgroup>", "<input>", "<input type=hidden>", "<hr>", "<svg>", "</svg>", "<foreignObject>", "<math>", "<mi>",
+    "<annotation-xml encoding=text/html>", "<desc/>", "<![CDATA[x]]>", "<object>", "</object>", "<ruby>", "<rt>",
+    "<pre>\n", "<textarea>", "</textarea>", "<style>", "</style>", "<frameset>", "<frame>", "<head>", "</head>",
+    "<body c>", "</body>", "</html>", "<!--c-->", "<!DOCTYPE html>",
+]
+
+priv fn draw_source(mut t: std.Tape) -> str {
+    let out = ""
+    for _ in 0..t.pick(24) {
+        match t.pick(8) {
+            0 => out.push(t.utf8(4))
+            1 => out.push(" ")
+            2 => out.push("x")
+            3 => out.push("\u{0}")
+            _ => out.push(PIECES[t.pick(72)])
+        }
+    }
+    out
+}
+
+priv fn draw_context(mut t: std.Tape) -> Context {
+    let names: Vec<str> = ["body", "table", "tr", "td", "select", "template", "html", "frameset", "form", "colgroup", "textarea"]
+    match t.pick(13) {
+        0 => Context { name: "foreignObject", ns: .Svg }
+        1 => Context { name: "mi", ns: .MathMl }
+        n => Context { name: names[n - 2].clone(), in_form: t.pick(4) == 0 }
+    }
+}
+
+/// Whether the links of all nodes agree, and going down from the root ends.
+priv fn is_sound(d: Document) -> bool {
+    for i in 0..d.count() {
+        let last: Option<u32> = .None
+        let child = d.first_child(i)
+        let steps: u32 = 0
+        while child is .Some(c) {
+            if d.parent(c) != .Some(i) || d.previous(c) != last || steps > d.count() { return false }
+            if d.kind(c) == .Text && d.text(c).is_empty() { return false }
+            last = child
+            child = d.next(c)
+            steps += 1
+        }
+        if d.last_child(i) != last { return false }
+        let up = i
+        steps = 0
+        while d.parent(up) is .Some(p) {
+            up = p
+            steps += 1
+            if steps > d.count() { return false }
+        }
+    }
+    true
+}
+
+test "any source makes a sound tree" {
+    verify.property(seed: 1, trials: 10000) { mut t =>
+        let d = parse(draw_source(mut t))
+        // the document always has these two
+        is_sound(d) && d.outer_html(0).contains("<html") && d.outer_html(0).contains("<head")
+    }
+    verify.property(seed: 2, trials: 10000) { mut t =>
+        let context = draw_context(mut t)
+        is_sound(parse_fragment(draw_source(mut t), context, Options { errors: true }))
+    }
+}
+
+/// Whether what elements remember about scopes is the same as what a search finds, after every token.
+priv fn remembers_scopes(source: str) -> bool {
+    let z = Tokenizer.new(source, Options {})
+    let b = Builder.new(Options {})
+    let token = Token.new()
+    loop {
+        z.in_foreign = b.in_foreign()
+        z.next(mut token)
+        b.accept(mut token)
+        if b.next_state is .Some(next) {
+            z.state = next
+            b.next_state = .None
+        }
+        if b.open.is_empty() { continue }
+        let in_template = false
+        for o in b.open { in_template = in_template || o.is(.Template) }
+        if in_template != b.in_template()
+            || b.has(.Button, { o => o.is(.P) }) != b.has_tag(.Button, .P)
+            || b.has(.Default, { o => o.is(.Select) }) != b.has_tag(.Default, .Select) {
+            return false
+        }
+        if token.kind is .Eof { return true }
+    }
+}
+
+test "elements remember scopes" {
+    verify.property(seed: 3, trials: 10000) { mut t => remembers_scopes(draw_source(mut t)) }
+    // The adoption agency algorithm gives up after 8 rounds, and leaves a copy of `<b>` open. That copy is
+    // the current element once the elements in it are closed.
+    let deep = "${"<div>".repeat(10)}</b>${"</div>".repeat(10)}"
+    assert remembers_scopes("<select><b>$deep")
+    assert remembers_scopes("<template><b>$deep")
+}
+
+test "escaped text comes back as it was" {
+    verify.property(seed: 4, trials: 5000) { mut t =>
+        let text = "x${t.utf8(40)}".replace("\r", "").replace("\u{0}", "")
+        let escaped = text.replace("&", "&amp;").replace("<", "&lt;")
+        let d = parse_fragment("<p>$escaped", Context {}, Options {})
+        d.first_child(d.first_child(0) ?? 0) is .Some(node) && d.text(node) == text
+    }
+}
+
+test "deep nesting needs no deep stack, and little time" {
+    for tag in ["<div>", "<b>", "<svg>", "<table><td>", "<template>", "<b><p>"] {
+        let source = tag.repeat(20000)
+        let d = parse(source)
+        assert d.count() >= 20000
+        assert d.outer_html(0).len() > source.len()
+    }
+}

@@ -181,15 +181,12 @@ priv fn follows(z: Tokenizer, ahead: u64, word: str) -> bool {
 
 // Text
 
+/// The bytes that text is read up to.
+priv const TEXT_STOPS: std.bytes.ByteSet = std.bytes.ByteSet.of(b"<&\x00\r")
+
 priv fn read_data(mut z: Tokenizer, mut t: Token) {
     loop {
-        let i = z.at
-        while i < z.src.len() {
-            let c = z.src[i]
-            if c == '<' || c == '&' || c == 0 || c == '\r' { break }
-            i += 1
-        }
-        copy_to(mut z, mut t.text, i)
+        copy_to(mut z, mut t.text, TEXT_STOPS.find_first(z.src, z.at) ?? z.src.len())
         if at_end(z) { break }
         match z.src[z.at] {
             '&' => read_reference(mut z, mut t.text, false)
@@ -792,12 +789,12 @@ priv fn entity_length(i: u64) -> u64 { (ENTITY_NAMES_AT[i + 1] - ENTITY_NAMES_AT
 
 /// The first of the names from `low` up to `high` whose byte `n` is at least `c`. They're the same before `n`.
 priv fn first_entity(low: u64, high: u64, n: u64, c: u8) -> u64 {
-    loop (low: u64 = low, high: u64 = high) {
-        if low == high { break low }
-        let mid = (low + high) / 2
+    loop (from: u64 = low, to: u64 = high) {
+        if from == to { break from }
+        let mid = (from + to) / 2
         let before = entity_length(mid) <= n || ENTITY_NAMES.byte(ENTITY_NAMES_AT[mid].to_u64() + n) < c
-        if before { continue(mid + 1, high) }
-        continue(low, mid)
+        if before { continue(mid + 1, to) }
+        continue(from, mid)
     }
 }
 
